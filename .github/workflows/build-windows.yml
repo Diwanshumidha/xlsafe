@@ -1,0 +1,93 @@
+name: Build, sign and release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - id: meta
+        shell: bash
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Check tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: test "${GITHUB_REF_NAME#v}" = "${{ steps.meta.outputs.version }}"
+      - run: npm ci
+      - run: npm run build-excel-server
+      - run: npm test
+      - run: npm run dist:win
+      - id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: XLSafe-${{ steps.meta.outputs.version }}-unsigned
+          path: |
+            release/XLSafe-Setup-*.exe
+            release/XLSafe-*-portable.exe
+          if-no-files-found: error
+
+  # Runs once SignPath is set up (repository variable SIGNPATH_ORGANIZATION_ID and secret
+  # SIGNPATH_API_TOKEN). Every request waits for manual approval in SignPath.
+  sign:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: xlsafe
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: release
+          github-artifact-id: ${{ needs.build.outputs.artifact-id }}
+          parameters: |
+            version: "${{ needs.build.outputs.version }}"
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 86400
+          output-artifact-directory: signed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XLSafe-${{ needs.build.outputs.version }}-signed
+          path: signed/*.exe
+          if-no-files-found: error
+
+  release:
+    needs: [build, sign]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' && (needs.sign.result == 'success' || needs.sign.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: XLSafe-${{ needs.build.outputs.version }}-${{ needs.sign.result == 'success' && 'signed' || 'unsigned' }}
+          path: out
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ needs.sign.result == 'success' }}
+        run: |
+          notes="Download **XLSafe-Setup-${{ needs.build.outputs.version }}.exe** to install (recommended), or the portable exe to run without installing."
+          if [ "$SIGNED" != "true" ]; then notes="$notes"$'\n\n'"These builds are not code-signed yet; Windows SmartScreen will ask you to confirm (More info → Run anyway)."; fi
+          notes="$notes"$'\n\n'"[Code signing policy](https://github.com/${{ github.repository }}#code-signing-policy) · [Privacy policy](https://github.com/${{ github.repository }}/blob/main/PRIVACY.md)"
+          gh release create "$GITHUB_REF_NAME" out/*.exe --repo "${{ github.repository }}" --title "XLSafe $GITHUB_REF_NAME" --notes "$notes"

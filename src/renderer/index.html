@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>XLSafe</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- ============ First-run setup ============ -->
+  <div id="wizard" class="wizard" hidden>
+    <div class="wizard-card">
+      <div class="wizard-steps" id="wizard-dots"></div>
+
+      <section data-step="0">
+        <div class="brand-mark big">XL</div>
+        <h1>Welcome to XLSafe</h1>
+        <p class="lead">XLSafe lets Claude read and edit your Excel files without risking your originals.</p>
+        <ul class="checklist">
+          <li><b>You choose the folder.</b> Claude can only see Excel files inside it.</li>
+          <li><b>You approve every edit.</b> A pop-up asks before Claude can change a file.</li>
+          <li><b>Claude edits a copy.</b> Your file only changes when you click <i>Apply</i>.</li>
+          <li><b>Automatic backups.</b> The last 3 versions of every changed file are kept.</li>
+        </ul>
+        <p class="small muted privacy-note"><b>Privacy:</b> XLSafe has no accounts or tracking. Your file contents only leave this PC while you're sharing, and only go to the AI assistant you connect (through the connection you choose). <a href="#" data-action="show-privacy">Read the privacy policy</a></p>
+        <div class="wizard-actions"><span></span><button class="btn primary" data-next>Get started</button></div>
+      </section>
+
+      <section data-step="1" hidden>
+        <h2>Step 1: Choose your Excel folder</h2>
+        <p class="muted">Pick the folder where you keep the Excel files Claude should work on. Sub-folders are included. You can add more folders later.</p>
+        <div id="wizard-folders" class="folder-list"></div>
+        <button class="btn" data-action="add-folder">+ Choose a folder…</button>
+        <div class="wizard-actions"><button class="btn ghost" data-back>Back</button><button class="btn primary" data-next id="wizard-folder-next" disabled>Continue</button></div>
+      </section>
+
+      <section data-step="2" hidden>
+        <h2>Step 2: How will Claude reach this computer?</h2>
+        <p class="muted">XLSafe opens a private, encrypted link so Claude can reach your files. Nobody can use it without the secret link.</p>
+        <label class="option">
+          <input type="radio" name="wiz-mode" value="quick" checked>
+          <span><b>Quick link</b> <em class="tag">Recommended</em><br><small>Works right away, with no account needed. The link changes every time you start sharing, so you paste the new link into Claude each time.</small></span>
+        </label>
+        <label class="option">
+          <input type="radio" name="wiz-mode" value="tailscale">
+          <span><b>Permanent link (Tailscale)</b> <em class="tag muted-tag">Free, needs the Tailscale app</em><br><small>The link never changes, so you add it to Claude only once. Install Tailscale and sign in first.</small></span>
+        </label>
+        <label class="option">
+          <input type="radio" name="wiz-mode" value="named">
+          <span><b>Permanent link (Cloudflare)</b> <em class="tag muted-tag">Needs your own domain</em><br><small>For IT teams that already use Cloudflare. Set up in Settings later.</small></span>
+        </label>
+        <div class="wizard-actions"><button class="btn ghost" data-back>Back</button><button class="btn primary" data-next>Continue</button></div>
+      </section>
+
+      <section data-step="3" hidden>
+        <h2>You're all set</h2>
+        <p class="lead">Here's how to use XLSafe each time:</p>
+        <ol class="steps">
+          <li>Click <b>Start sharing</b> on the Home page.</li>
+          <li>Click <b>Copy link</b> and add it in Claude under <b>Settings → Connectors → Add custom connector</b>.</li>
+          <li>Ask Claude to work on your file. Approve the pop-up when Claude wants to edit.</li>
+          <li>Open <b>Review changes</b>, look at what changed, and click <b>Apply</b>.</li>
+        </ol>
+        <div class="wizard-actions"><button class="btn ghost" data-back>Back</button><button class="btn primary" data-action="finish-setup">Open XLSafe</button></div>
+      </section>
+    </div>
+  </div>
+
+  <!-- ============ Main app ============ -->
+  <div class="app" id="app">
+    <nav class="sidebar">
+      <div class="brand"><div class="brand-mark">XL</div><span>XLSafe</span></div>
+      <button class="nav active" data-page="home"><span class="ico">⌂</span>Home</button>
+      <button class="nav" data-page="changes"><span class="ico">✎</span>Review changes <span class="badge" id="changes-badge" hidden>0</span></button>
+      <button class="nav" data-page="backups"><span class="ico">↺</span>Backups</button>
+      <button class="nav" data-page="activity"><span class="ico">≡</span>Activity</button>
+      <button class="nav" data-page="settings"><span class="ico">⚙</span>Settings</button>
+      <div class="sidebar-foot" id="version"></div>
+    </nav>
+
+    <main>
+      <!-- Home -->
+      <section class="page" id="page-home">
+        <header class="page-head"><h1>Home</h1></header>
+
+        <div class="card status-card" id="status-card">
+          <div class="status-row">
+            <div class="status-dot" id="status-dot"></div>
+            <div class="status-text">
+              <div class="status-title" id="status-title">Not sharing</div>
+              <div class="status-sub muted" id="status-sub">Claude can't reach your files.</div>
+            </div>
+            <button class="btn primary large" id="share-btn" data-action="toggle-sharing">Start sharing</button>
+          </div>
+          <div class="alert error" id="status-error" hidden><span id="status-error-text"></span> <button class="btn" id="status-action" data-action="open-action" hidden>Fix this</button></div>
+          <div class="alert info" id="status-notice" hidden></div>
+
+          <div id="link-box" class="link-box" hidden>
+            <label>Your private link for Claude</label>
+            <div class="link-row">
+              <code id="link-text"></code>
+              <button class="btn" data-action="copy-link" id="copy-btn">Copy link</button>
+            </div>
+            <p class="small muted">⚠ Treat this link like a password. Anyone who has it can ask to edit your shared files while sharing is on.</p>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>Connect Claude</h3>
+            <ol class="steps compact">
+              <li>Click <b>Start sharing</b>, then <b>Copy link</b>.</li>
+              <li>In Claude, go to <a href="#" data-action="open-connectors">Settings → Connectors</a> and click <b>Add custom connector</b>.</li>
+              <li>Name it <b>Excel</b>, paste the link, and click <b>Add</b>.</li>
+              <li>In a chat, turn on the <b>Excel</b> connector and ask, e.g. <i>“Add a totals row to my budget file.”</i></li>
+            </ol>
+            <p class="small muted" id="quick-hint">Using a Quick link: the link changes each time you start sharing, so edit the connector and paste the new link.</p>
+            <p class="small muted" id="stable-hint" hidden>Your link is permanent: add it to Claude once and it keeps working every time you start sharing.</p>
+          </div>
+          <div class="card">
+            <h3>Shared folders</h3>
+            <div id="home-folders" class="folder-list compact"></div>
+            <p class="small muted">Claude can only see Excel files (.xlsx, .xlsm, .xltx, .xltm) inside these folders.</p>
+          </div>
+        </div>
+
+        <div class="card pending-card" id="pending-card" hidden>
+          <div><b id="pending-count"></b> waiting for your review.</div>
+          <button class="btn primary" data-page-link="changes">Review changes</button>
+        </div>
+      </section>
+
+      <!-- Review changes -->
+      <section class="page" id="page-changes" hidden>
+        <header class="page-head">
+          <h1>Review changes</h1>
+          <p class="muted">Claude's edits are kept in safe copies. Nothing changes in your real files until you click <b>Apply</b>. Your file is backed up first.</p>
+        </header>
+        <div id="changes-list"></div>
+        <div class="empty" id="changes-empty">
+          <div class="empty-ico">✓</div>
+          <div>No pending changes. When Claude edits a file, it shows up here.</div>
+        </div>
+      </section>
+
+      <!-- Backups -->
+      <section class="page" id="page-backups" hidden>
+        <header class="page-head">
+          <h1>Backups</h1>
+          <p class="muted">Before a file is changed, XLSafe saves the previous version. The <b>last 3 versions</b> of every file are kept.</p>
+        </header>
+        <div id="backups-list"></div>
+        <div class="empty" id="backups-empty">
+          <div class="empty-ico">↺</div>
+          <div>No backups yet. They're created when you apply changes.</div>
+        </div>
+      </section>
+
+      <!-- Activity -->
+      <section class="page" id="page-activity" hidden>
+        <header class="page-head">
+          <h1>Activity</h1>
+          <p class="muted">Everything Claude did and every decision you made in this session.</p>
+        </header>
+        <div class="card flush"><ul id="activity-list" class="activity"></ul></div>
+        <div class="empty" id="activity-empty"><div class="empty-ico">≡</div><div>Nothing yet.</div></div>
+      </section>
+
+      <!-- Settings -->
+      <section class="page" id="page-settings" hidden>
+        <header class="page-head"><h1>Settings</h1></header>
+        <div class="alert info" id="settings-locked" hidden>Stop sharing to change these settings.</div>
+
+        <div class="card">
+          <h3>Shared folders</h3>
+          <div id="settings-folders" class="folder-list"></div>
+          <button class="btn lockable" data-action="add-folder">+ Add folder…</button>
+        </div>
+
+        <div class="card">
+          <h3>Connection</h3>
+          <label class="option">
+            <input class="lockable" type="radio" name="mode" value="quick">
+            <span><b>Quick link</b> <em class="tag">Recommended</em><br><small>No account needed. A new link is made each time you start sharing.</small></span>
+          </label>
+          <label class="option">
+            <input class="lockable" type="radio" name="mode" value="tailscale">
+            <span><b>Permanent link (Tailscale)</b> <em class="tag muted-tag">Free</em><br><small>The link never changes. Needs the free Tailscale app installed and signed in on this PC. <a href="#" data-action="open-ts-download">Download Tailscale</a></small></span>
+          </label>
+          <div class="named-fields" id="ts-fields" hidden>
+            <div class="row" style="margin-top:0"><button class="btn" data-action="ts-check">Check Tailscale</button><span class="small" id="ts-status"></span></div>
+            <p class="small muted">First time only: Tailscale may ask you to turn on <b>Funnel</b> (it lets Claude reach this PC). XLSafe shows a button for it when you start sharing.</p>
+          </div>
+          <label class="option">
+            <input class="lockable" type="radio" name="mode" value="named">
+            <span><b>Permanent link (Cloudflare)</b> <em class="tag muted-tag">Needs your own domain</em><br><small>The link never changes. Needs a domain on Cloudflare and a tunnel pointing to <code>http://localhost:<span id="port-label"></span></code>. <a href="#" data-action="open-cf-guide">Setup guide</a></small></span>
+          </label>
+          <div class="named-fields" id="named-fields" hidden>
+            <label class="field">Public hostname<input class="lockable" id="named-host" placeholder="excel.yourcompany.com" autocomplete="off" spellcheck="false"></label>
+            <label class="field">Tunnel token<input class="lockable" id="named-token" type="password" placeholder="Paste token (saved encrypted)" autocomplete="off" spellcheck="false"></label>
+            <div class="row"><button class="btn lockable" data-action="save-named">Save stable link</button><button class="btn ghost lockable" data-action="clear-named">Remove</button><span class="small muted" id="named-status"></span></div>
+          </div>
+          <label class="option">
+            <input class="lockable" type="radio" name="mode" value="none">
+            <span><b>This computer only</b> <em class="tag muted-tag">Advanced</em><br><small>No tunnel. Only for AI apps running on this same computer.</small></span>
+          </label>
+        </div>
+
+        <div class="card">
+          <h3>Safety</h3>
+          <label class="field inline">Stop sharing automatically after
+            <select class="lockable" id="set-timeout"></select>
+          </label>
+          <label class="field inline">Deny edit requests I don't answer within
+            <select class="lockable" id="set-approval">
+              <option value="30">30 seconds</option><option value="45">45 seconds</option><option value="60">60 seconds</option><option value="75">75 seconds</option><option value="90">90 seconds</option>
+            </select>
+          </label>
+          <label class="field inline">Largest file Claude may open
+            <select class="lockable" id="set-maxsize">
+              <option value="10">10 MB</option><option value="25">25 MB</option><option value="50">50 MB</option><option value="100">100 MB</option><option value="250">250 MB</option>
+            </select>
+          </label>
+          <div class="row">
+            <button class="btn lockable" data-action="new-link">Create a new secret link</button>
+            <span class="small muted">The old link stops working immediately. Use this if you think someone else got your link.</span>
+          </div>
+        </div>
+
+        <div class="card" id="shortcuts-card" hidden>
+          <h3>Shortcuts</h3>
+          <label class="check"><input type="checkbox" id="set-startmenu"> Show XLSafe in the Start menu (search “XLSafe”)</label>
+          <label class="check"><input type="checkbox" id="set-desktop"> Put an XLSafe shortcut on the Desktop</label>
+          <p class="small muted">If you move the XLSafe file to another folder, open it once from the new place and the shortcuts update themselves.</p>
+        </div>
+
+        <div class="card">
+          <h3>Privacy &amp; data</h3>
+          <p class="small muted">XLSafe has no accounts, telemetry or ads. <a href="#" data-action="show-privacy">Read the privacy policy</a></p>
+          <div class="row">
+            <button class="btn danger" data-action="remove-data">Remove XLSafe data…</button>
+            <span class="small muted">Deletes settings, pending copies, backups and logs. Your Excel files aren't touched.</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Check my setup</h3>
+          <p class="small muted">Run this if something isn't working.</p>
+          <button class="btn" data-action="diagnostics">Run check</button>
+          <ul id="diag-list" class="diag"></ul>
+          <p class="small muted"><a href="#" data-action="open-data">Open XLSafe data folder</a> (logs, working copies, backups)</p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Confirm modal -->
+  <div class="modal-backdrop" id="modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <h3 id="modal-title"></h3>
+      <p id="modal-body"></p>
+      <div class="modal-actions">
+        <button class="btn ghost" id="modal-cancel">Cancel</button>
+        <button class="btn primary" id="modal-ok">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="privacy-modal" hidden>
+    <div class="modal wide" role="dialog" aria-modal="true" aria-label="Privacy policy">
+      <div class="doc" id="privacy-body"></div>
+      <div class="modal-actions"><button class="btn primary" data-action="close-privacy">Close</button></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>

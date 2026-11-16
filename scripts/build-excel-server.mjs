@@ -1,0 +1,44 @@
+// Builds XLSafe's patched excel-mcp-server from a pinned upstream commit.
+// The patch (third_party/excel-mcp-server/xlsafe-no-ole.patch) stops it from touching the
+// user's running Excel over OLE; see the patch for details.
+//
+// Usage: node scripts/build-excel-server.mjs      (needs git and Go >= 1.23)
+// Output: vendor/win/excel-mcp-server.exe and vendor/<this-os>/excel-mcp-server
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const REPO = "https://github.com/negokaz/excel-mcp-server";
+const TAG = "v0.12.0";
+const COMMIT = "1ff4340573c3e421920282da1602afd89f3bb282";
+
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+const patch = path.join(root, "third_party", "excel-mcp-server", "xlsafe-no-ole.patch");
+const work = fs.mkdtempSync(path.join(os.tmpdir(), "xlsafe-excel-server-"));
+const run = (cmd, args, opts = {}) => execFileSync(cmd, args, { stdio: "inherit", ...opts });
+
+try {
+  run("git", ["clone", "--quiet", "--depth", "1", "--branch", TAG, REPO, work]);
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: work }).toString().trim();
+  if (head !== COMMIT) throw new Error(`Tag ${TAG} points to ${head}, expected ${COMMIT}. Refusing to build.`);
+  run("git", ["apply", "-p1", patch], { cwd: work });
+
+  const targets = [{ goos: "windows", goarch: "amd64", out: path.join(root, "vendor", "win", "excel-mcp-server.exe") }];
+  const hostDir = { win32: "win", linux: "linux", darwin: "darwin" }[process.platform];
+  const hostArch = { x64: "amd64", arm64: "arm64" }[process.arch];
+  if (hostDir && hostDir !== "win" && hostArch) {
+    targets.push({ goos: process.platform, goarch: hostArch, out: path.join(root, "vendor", hostDir, "excel-mcp-server") });
+  }
+  for (const t of targets) {
+    fs.mkdirSync(path.dirname(t.out), { recursive: true });
+    console.log(`Building ${t.goos}/${t.goarch} → ${path.relative(root, t.out)}`);
+    run("go", ["build", "-trimpath", "-ldflags", `-s -w -X main.version=${TAG.slice(1)}-xlsafe`, "-o", t.out, "./cmd/excel-mcp-server"], {
+      cwd: work,
+      env: { ...process.env, GOOS: t.goos, GOARCH: t.goarch, CGO_ENABLED: "0" },
+    });
+  }
+} finally {
+  fs.rmSync(work, { recursive: true, force: true });
+}

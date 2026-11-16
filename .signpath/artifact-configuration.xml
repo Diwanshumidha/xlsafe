@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Paste this into SignPath: Project "xlsafe" > Artifact configurations > "release".
+  The GitHub artifact is a ZIP containing XLSafe-Setup-<version>.exe and XLSafe-<version>-portable.exe.
+  Both must carry ProductName "XLSafe" and the release version (electron-builder writes these).
+  The bundled excel-mcp-server.exe and cloudflared.exe are third-party and are NOT signed by this project.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file-set product-name="XLSafe" product-version="${version}">
+      <include path="XLSafe-Setup-*.exe" />
+      <include path="XLSafe-*-portable.exe" />
+      <for-each>
+        <authenticode-sign />
+      </for-each>
+    </pe-file-set>
+  </zip-file>
+</artifact-configuration>

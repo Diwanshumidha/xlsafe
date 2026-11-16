@@ -1,0 +1,53 @@
+appId: io.github.diwanshumidha.xlsafe
+productName: XLSafe
+copyright: Copyright © 2026 Diwanshu
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**/*
+  - src/renderer/**/*
+  - build/icon.png
+  - PRIVACY.md
+  - package.json
+extraResources:
+  # Patched build of excel-mcp-server (scripts/build-excel-server.mjs). Upstream doesn't publish
+  # signed builds, so XLSafe ships it unsigned rather than signing someone else's software.
+  - from: vendor/win/excel-mcp-server.exe
+    to: bin/excel-mcp-server.exe
+  # Official Cloudflare release, checksum-verified (scripts/fetch-cloudflared.mjs).
+  - from: vendor/win/cloudflared.exe
+    to: bin/cloudflared.exe
+  - from: build/icon.ico
+    to: icon.ico
+  - from: third_party/licenses
+    to: licenses
+  - from: third_party/NOTICE.md
+    to: licenses/NOTICE.md
+  - from: LICENSE
+    to: licenses/XLSafe-LICENSE.txt
+asar: true
+win:
+  target:
+    - target: nsis       # installer with uninstaller (recommended for users)
+      arch: [x64]
+    - target: portable   # single XLSafe.exe, no install
+      arch: [x64]
+  icon: build/icon.ico
+  # Writes the icon and the ProductName/FileVersion metadata into the exe (SignPath requires
+  # the metadata). Needs Windows or Wine; local Linux builds use `npm run dist:win:local`.
+  # Signing itself happens afterwards in CI through SignPath, not here.
+  signAndEditExecutable: true
+  legalTrademarks: XLSafe
+nsis:
+  oneClick: true
+  perMachine: false
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: XLSafe
+  runAfterFinish: true
+  deleteAppDataOnUninstall: false
+  include: build/installer.nsh
+  artifactName: XLSafe-Setup-${version}.${ext}
+portable:
+  artifactName: XLSafe-${version}-portable.${ext}

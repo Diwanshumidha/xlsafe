@@ -1,0 +1,154 @@
+diff --git a/internal/excel/excel.go b/internal/excel/excel.go
+index 1c54574..2b5fb85 100644
+--- a/internal/excel/excel.go
++++ b/internal/excel/excel.go
+@@ -96,15 +96,25 @@ type FillStyle struct {
+ // It first tries to open the file using OLE automation, and if that fails,
+ // it tries to using the excelize library.
+ func OpenFile(absoluteFilePath string) (Excel, func(), error) {
+-	ole, releaseFn, err := NewExcelOle(absoluteFilePath)
+-	if err == nil {
+-		return ole, releaseFn, nil
+-	}
+-	// If OLE fails, try Excelize
++	// XLSafe: never attach to the user's running Excel over OLE. Upstream's NewExcelOle
++	// disables ScreenUpdating/EnableEvents on whatever Excel is open and does not restore
++	// them when the workbook isn't found, leaving the user's Excel blank and unresponsive.
++	// XLSafe always works on private copies, so the file-based engine is all we need.
+ 	workbook, err := excelize.OpenFile(absoluteFilePath)
+ 	if err != nil {
+ 		return nil, func() {}, err
+ 	}
++	// XLSafe: several excelize operations (CopySheet, MoveSheet, ...) dereference SheetViews
++	// without a nil check and crash on sheets without <sheetViews>, which is common in files
++	// not saved by Excel itself. GetSheetView adds the default view where it's missing.
++	for _, name := range workbook.GetSheetList() {
++		workbook.GetSheetView(name, 0)
++		// XLSafe: files written by streaming exporters often omit <dimension>; reads then fail
++		// with "no range available" and writes with "invalid range format". Rebuild it.
++		if dim, err := workbook.GetSheetDimension(name); err == nil && dim == "" {
++			fixSheetDimension(workbook, name)
++		}
++	}
+ 	excelize := NewExcelizeExcel(workbook)
+ 	return excelize, func() {
+ 		workbook.Close()
+@@ -344,3 +354,32 @@ func FillShadingValues() []FillShading {
+ 		FillShadingFromCorner,
+ 	}
+ }
++
++// fixSheetDimension scans a sheet once and records its used range (A1:<last col><last row>).
++func fixSheetDimension(f *excelize.File, sheet string) {
++	rows, err := f.Rows(sheet)
++	if err != nil {
++		return
++	}
++	defer rows.Close()
++	rowNum, maxRow, maxCol := 0, 0, 0
++	for rows.Next() {
++		rowNum++
++		cols, err := rows.Columns()
++		if err != nil {
++			return
++		}
++		if len(cols) > 0 {
++			maxRow = rowNum
++			if len(cols) > maxCol {
++				maxCol = len(cols)
++			}
++		}
++	}
++	if maxRow == 0 {
++		return
++	}
++	if end, err := excelize.CoordinatesToCellName(maxCol, maxRow); err == nil {
++		f.SetSheetDimension(sheet, "A1:"+end)
++	}
++}
+diff --git a/internal/excel/excel_excelize.go b/internal/excel/excel_excelize.go
+index eb4fb22..75a0ad0 100644
+--- a/internal/excel/excel_excelize.go
++++ b/internal/excel/excel_excelize.go
+@@ -77,6 +77,13 @@ func (e *ExcelizeExcel) GetSheets() ([]Worksheet, error) {
+ // we ignore this restriction.
+ // https://github.com/qax-os/excelize/blob/v2.9.0/file.go#L71-L73
+ func (w *ExcelizeExcel) Save() error {
++	// XLSafe: excelize writes formulas without cached results. Ask Excel to recalculate the
++	// whole workbook when it opens it, otherwise new formulas can show blank/0 until F9.
++	// Excel clears this flag the next time the user saves.
++	fullCalc := true
++	if err := w.file.SetCalcProps(&excelize.CalcPropsOptions{FullCalcOnLoad: &fullCalc}); err != nil {
++		return err
++	}
+ 	file, err := os.OpenFile(filepath.Clean(w.file.Path), os.O_WRONLY|os.O_TRUNC|os.O_CREATE, os.ModePerm)
+ 	if err != nil {
+ 		return err
+@@ -139,6 +146,9 @@ func (w *ExcelizeWorksheet) SetValue(cell string, value any) error {
+ }
+ 
+ func (w *ExcelizeWorksheet) SetFormula(cell string, formula string) error {
++	// XLSafe: OOXML stores formulas without the leading "=" (that's what Excel itself writes).
++	// GetFormula adds it back for display.
++	formula = strings.TrimPrefix(formula, "=")
+ 	if err := w.file.SetCellFormula(w.sheetName, cell, formula); err != nil {
+ 		return err
+ 	}
+diff --git a/internal/server/server.go b/internal/server/server.go
+index 6882a74..9387675 100644
+--- a/internal/server/server.go
++++ b/internal/server/server.go
+@@ -1,7 +1,6 @@
+ package server
+ 
+ import (
+-	"runtime"
+ 
+ 	"github.com/mark3labs/mcp-go/server"
+ 	"github.com/negokaz/excel-mcp-server/internal/tools"
+@@ -19,9 +18,8 @@ func New(version string) *ExcelServer {
+ 	)
+ 	tools.AddExcelDescribeSheetsTool(s.server)
+ 	tools.AddExcelReadSheetTool(s.server)
+-	if runtime.GOOS == "windows" {
+-		tools.AddExcelScreenCaptureTool(s.server)
+-	}
++	// XLSafe: screen capture is disabled. It starts a hidden Excel that is never quit
++	// (upstream calls Application.Close, which doesn't exist) and later hijacks the user's files.
+ 	tools.AddExcelWriteToSheetTool(s.server)
+ 	tools.AddExcelCreateTableTool(s.server)
+ 	tools.AddExcelCopySheetTool(s.server)
+diff --git a/internal/tools/excel_write_to_sheet.go b/internal/tools/excel_write_to_sheet.go
+index 17a98d1..39a09c3 100644
+--- a/internal/tools/excel_write_to_sheet.go
++++ b/internal/tools/excel_write_to_sheet.go
+@@ -159,11 +159,17 @@ func writeSheet(fileAbsolutePath string, sheetName string, newSheet bool, rangeS
+ 	}
+ 
+ 	// HTMLテーブルの生成
++	// XLSafe: echo at most the first 100 written rows. Echoing a 100,000-row write produced a
++	// >10 MB reply, larger than MCP clients accept, and is useless to the model anyway.
++	echoEndRow := endRow
++	if echoEndRow > startRow+99 {
++		echoEndRow = startRow + 99
++	}
+ 	var table *string
+ 	if wroteFormula {
+-		table, err = CreateHTMLTableOfFormula(worksheet, startCol, startRow, endCol, endRow)
++		table, err = CreateHTMLTableOfFormula(worksheet, startCol, startRow, endCol, echoEndRow)
+ 	} else {
+-		table, err = CreateHTMLTableOfValues(worksheet, startCol, startRow, endCol, endRow)
++		table, err = CreateHTMLTableOfValues(worksheet, startCol, startRow, endCol, echoEndRow)
+ 	}
+ 	if err != nil {
+ 		return nil, err
+@@ -178,6 +184,9 @@ func writeSheet(fileAbsolutePath string, sheetName string, newSheet bool, rangeS
+ 	html += "</ul>\n"
+ 	html += "<h2>Notice</h2>\n"
+ 	html += "<p>Values wrote successfully.</p>\n"
++	if echoEndRow < endRow {
++		html += fmt.Sprintf("<p>Only the first %d of %d written rows are shown above.</p>\n", echoEndRow-startRow+1, endRow-startRow+1)
++	}
+ 
+ 	return mcp.NewToolResultText(html), nil
+ }
