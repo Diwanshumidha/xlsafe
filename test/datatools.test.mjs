@@ -320,8 +320,19 @@ describe("data tools end to end", () => {
       { allOrNothing: true },
     );
     assert.equal(res.saved, false);
-    assert.deepEqual(res.skipped, [{ cell: "H4", reason: "not empty" }]);
+    assert.deepEqual(res.skipped, [{ cell: "H4", reason: "not empty", sheet }]);
     assert.deepEqual(fs.readFileSync(p), before);
+  });
+
+  test("the engine's cached workbook is reloaded after XLSafe's fast writer changes the file", async () => {
+    const [wc] = engine.listChanges();
+    const first = await call("read_sheet", { file: F, sheetName: "Asset Register", range: "H6:H6" });
+    assert.ok(!first.text.includes("fresh"), first.text);
+    await new Promise((r) => setTimeout(r, 20));
+    const res = await writeEmptyCells(engine.workPath(wc.id), [{ sheet: "xl/worksheets/sheet1.xml", row: 6, col: 8, value: "fresh" }]);
+    assert.equal(res.saved, true);
+    const again = await call("read_sheet", { file: F, sheetName: "Asset Register", range: "H6:H6" });
+    assert.ok(again.text.includes("fresh"), again.text);
   });
 
   test("assign_ids refuses a stale match after the file changed", async () => {

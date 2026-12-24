@@ -1,7 +1,6 @@
-import fs from "node:fs";
-import JSZip from "jszip";
 import { UserError } from "./fsguard.js";
-import { encodeXml, numToCol, PREFIXED, splitRef } from "./xlsx.js";
+import { Book, encodeXml, numToCol, PREFIXED, splitRef } from "./xlsx.js";
+import { ZipFile } from "./zipfile.js";
 
 /**
  * Write plain values into empty cells of a working copy by editing the sheet XML directly.
@@ -24,7 +23,89 @@ export interface CellEdit {
 }
 export interface PatchResult {
   written: number;
-  skipped: { cell: string; reason: string }[];
+  skipped: { cell: string; reason: string; sheet?: string }[];
+}
+
+/**
+ * A workbook opened for writing: the zip, and each sheet's XML decompressed once and kept,
+ * so checking, scanning and patching the same sheet don't decompress it again.
+ */
+export class WorkbookPatch {
+  private xml = new Map<string, string>();
+  private blank: Set<number> | null = null;
+  private constructor(
+    readonly zip: ZipFile,
+    readonly book: Book,
+  ) {}
+
+  static async open(file: string): Promise<WorkbookPatch> {
+    const zip = await ZipFile.open(file);
+    return new WorkbookPatch(zip, Book.fromZip(zip));
+  }
+
+  sheetXml(path: string): string {
+    let x = this.xml.get(path);
+    if (x === undefined) {
+      x = this.zip.text(path) ?? "";
+      if (!x) throw new UserError("A sheet to write to is missing from the file.");
+      this.xml.set(path, x);
+    }
+    return x;
+  }
+
+  /** Indexes of shared strings that are empty or only spaces: cells pointing at them show as blank. */
+  private blankShared(): Set<number> {
+    if (!this.blank) {
+      this.blank = new Set();
+      this.book.strings().forEach((t, i) => {
+        if (!t.trim()) this.blank!.add(i);
+      });
+    }
+    return this.blank;
+  }
+
+  private group(edits: CellEdit[]): Map<string, Map<number, Map<number, string | number>>> {
+    const bySheet = new Map<string, Map<number, Map<number, string | number>>>();
+    for (const e of edits) {
+      let rows = bySheet.get(e.sheet);
+      if (!rows) bySheet.set(e.sheet, (rows = new Map()));
+      let cols = rows.get(e.row);
+      if (!cols) rows.set(e.row, (cols = new Map()));
+      cols.set(e.col, e.value);
+    }
+    return bySheet;
+  }
+
+  /** Which edits would be refused (cell not empty, or has a formula). Changes nothing. */
+  check(edits: CellEdit[]): PatchResult {
+    const res: PatchResult = { written: 0, skipped: [] };
+    for (const [path, rows] of this.group(edits)) {
+      const out = patchSheetXml(this.sheetXml(path), rows, this.blankShared(), true);
+      res.written += out.written;
+      res.skipped.push(...out.skipped.map((x) => ({ ...x, sheet: path })));
+    }
+    return res;
+  }
+
+  /** Patch in memory; call save() to write the file. Cells that can't be written are skipped and listed. */
+  apply(edits: CellEdit[]): PatchResult {
+    const res: PatchResult = { written: 0, skipped: [] };
+    for (const [path, rows] of this.group(edits)) {
+      const out = patchSheetXml(this.sheetXml(path), rows, this.blankShared());
+      res.written += out.written;
+      res.skipped.push(...out.skipped);
+      if (out.written) {
+        this.xml.set(path, out.xml);
+        this.zip.replace(path, out.xml);
+      }
+    }
+    return res;
+  }
+
+  /** Unchanged entries keep their original compressed bytes; only edited sheets are deflated again. */
+  save(file: string): Promise<void> {
+    return this.zip.save(file);
+  }
 }
 
 /**
@@ -32,52 +113,22 @@ export interface PatchResult {
  * belong together is never half written); the result then lists the cells that were refused.
  */
 export async function writeEmptyCells(file: string, edits: CellEdit[], opts: { allOrNothing?: boolean } = {}): Promise<PatchResult & { saved: boolean }> {
-  const zip = await JSZip.loadAsync(await fs.promises.readFile(file));
-  const blank = await blankSharedStrings(zip);
-  const bySheet = new Map<string, Map<number, Map<number, string | number>>>();
-  for (const e of edits) {
-    let rows = bySheet.get(e.sheet);
-    if (!rows) bySheet.set(e.sheet, (rows = new Map()));
-    let cols = rows.get(e.row);
-    if (!cols) rows.set(e.row, (cols = new Map()));
-    cols.set(e.col, e.value);
+  const wb = await WorkbookPatch.open(file);
+  if (opts.allOrNothing) {
+    const dry = wb.check(edits);
+    if (dry.skipped.length) return { written: 0, skipped: dry.skipped, saved: false };
   }
-  const res = { written: 0, skipped: [] as PatchResult["skipped"], saved: false };
-  for (const [sheetPath, rows] of bySheet) {
-    const entry = zip.file(sheetPath);
-    if (!entry) throw new UserError("A sheet to write to is missing from the file.");
-    const xml = await entry.async("string");
-    const out = patchSheetXml(xml, rows, blank);
-    res.written += out.written;
-    res.skipped.push(...out.skipped);
-    if (out.written) zip.file(sheetPath, out.xml, { createFolders: false });
-  }
-  if (opts.allOrNothing && res.skipped.length) return { ...res, written: 0 };
-  if (res.written) {
-    // Unchanged entries keep their original compressed bytes; only edited sheets are deflated again.
-    const buf = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE", compressionOptions: { level: 6 } });
-    const tmp = file + ".xlsafe-tmp";
-    await fs.promises.writeFile(tmp, buf);
-    await fs.promises.rename(tmp, file);
-    res.saved = true;
-  }
-  return res;
-}
-
-/** Indexes of shared strings that are empty or only spaces: cells pointing at them show as blank. */
-async function blankSharedStrings(zip: JSZip): Promise<Set<number>> {
-  const out = new Set<number>();
-  const xml = (await zip.file("xl/sharedStrings.xml")?.async("string")) ?? "";
-  const re = /<si>([\s\S]*?)<\/si>|<si\/>/g;
-  let i = 0;
-  for (let m; (m = re.exec(xml)); i++) if (isBlankText(m[1] ?? "")) out.add(i);
-  return out;
+  const res = wb.apply(edits);
+  if (!res.written) return { ...res, saved: false };
+  await wb.save(file);
+  return { ...res, saved: true };
 }
 
 /** True when the <t> runs of a string item hold nothing but whitespace. */
 function isBlankText(xml: string): boolean {
   const re = /<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g;
-  for (let m; (m = re.exec(xml.replace(/<rPh\b[\s\S]*?<\/rPh>/g, "")));) if (m[1].trim()) return false;
+  const clean = xml.replace(/<rPh\b[\s\S]*?<\/rPh>/g, "");
+  for (let m; (m = re.exec(clean));) if (m[1].trim()) return false;
   return true;
 }
 
@@ -93,6 +144,7 @@ export function patchSheetXml(
   xml: string,
   rows: Map<number, Map<number, string | number>>,
   blankShared: Set<number> = new Set(),
+  dryRun = false,
 ): { xml: string } & PatchResult {
   if (/<\w+:worksheet\b/.test(xml.slice(0, 2000))) throw new UserError(PREFIXED);
   const res: PatchResult = { written: 0, skipped: [] };
@@ -153,6 +205,7 @@ export function patchSheetXml(
   parts.push(xml.slice(pos, sdEnd));
   while (ti < targets.length) parts.push(newRow(targets[ti++]));
   parts.push(xml.slice(sdEnd));
+  if (dryRun) return { xml, ...res };
   let out = parts.join("");
   if (maxR) out = growDimension(out, minR, maxR, minC, maxC);
   return { xml: out, ...res };

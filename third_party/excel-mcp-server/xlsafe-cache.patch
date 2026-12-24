@@ -1,0 +1,510 @@
+diff --git c/internal/excel/cache.go i/internal/excel/cache.go
+new file mode 100644
+index 0000000..ab98a37
+--- /dev/null
++++ i/internal/excel/cache.go
+@@ -0,0 +1,136 @@
++package excel
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"io"
++	"os"
++	"runtime/debug"
++	"sync"
++	"time"
++
++	"github.com/xuri/excelize/v2"
++)
++
++// XLSafe: keep the last opened workbook parsed in memory between tool calls.
++//
++// Upstream opens and fully parses the workbook on every call. For a 100+ MB workbook that
++// is 10-20 seconds and gigabytes of memory per call, even to bold one cell. The cached
++// workbook is reused only while the file on disk is unchanged (same size and modification
++// time); any outside change (XLSafe's own fast writer, a new working copy) reloads it.
++//
++// A different path with the same bytes (XLSafe's working copy, made from the file it was
++// reading) also reuses the parsed workbook: the content hash is compared, and the workbook
++// is pointed at the new path.
++//
++// excelize normally drops its parsed copy of every sheet when it saves, so the next call
++// would parse a large sheet again (seconds); XLSafe's build patches excelize to keep them
++// (third_party/excel-mcp-server/excelize-keep-sheets.patch).
++//
++// A call that changes the workbook in memory but doesn't save it (it failed half way) drops
++// the cache, so memory never drifts from disk. All calls are serialized by one lock held
++// from OpenFile until the release function runs. After a while unused, the workbook is
++// dropped and its memory returned to the OS.
++
++const cacheIdle = 10 * time.Minute
++
++type cachedBook struct {
++	path  string
++	size  int64
++	mtime time.Time
++	hash  string // sha256 of the file as parsed; "" if unknown
++	book  *ExcelizeExcel
++}
++
++func fileHash(path string) string {
++	f, err := os.Open(path)
++	if err != nil {
++		return ""
++	}
++	defer f.Close()
++	h := sha256.New()
++	if _, err := io.Copy(h, f); err != nil {
++		return ""
++	}
++	return hex.EncodeToString(h.Sum(nil))
++}
++
++var (
++	cacheMu   sync.Mutex
++	cached    *cachedBook
++	idleTimer *time.Timer
++)
++
++// openCached returns the workbook for path, from cache when the file is unchanged.
++// The caller must call the returned release function exactly once.
++func openCached(path string, open func() (*excelize.File, error)) (*ExcelizeExcel, func(), error) {
++	cacheMu.Lock()
++	st, err := os.Stat(path)
++	if err != nil {
++		cacheMu.Unlock()
++		return nil, func() {}, err
++	}
++	if c := cached; c != nil && c.path == path && c.size == st.Size() && c.mtime.Equal(st.ModTime()) {
++		return reuse(c)
++	}
++	if c := cached; c != nil && c.path != path && c.hash != "" && c.size == st.Size() && fileHash(path) == c.hash {
++		c.path, c.mtime = path, st.ModTime()
++		c.book.file.Path = path
++		return reuse(c)
++	}
++	dropCacheLocked()
++	f, err := open()
++	if err != nil {
++		cacheMu.Unlock()
++		return nil, func() {}, err
++	}
++	c := &cachedBook{path: path, size: st.Size(), mtime: st.ModTime(), hash: fileHash(path), book: &ExcelizeExcel{file: f}}
++	cached = c
++	return c.book, func() { release(c) }, nil
++}
++
++func reuse(c *cachedBook) (*ExcelizeExcel, func(), error) {
++	c.book.dirty, c.book.saved = false, false
++	return c.book, func() { release(c) }, nil
++}
++
++func release(c *cachedBook) {
++	defer cacheMu.Unlock()
++	if cached != c {
++		return
++	}
++	switch {
++	case c.book.dirty:
++		// Changed in memory but not saved: the copy on disk is the truth.
++		dropCacheLocked()
++		return
++	case c.book.saved:
++		st, err := os.Stat(c.path)
++		if err != nil {
++			dropCacheLocked()
++			return
++		}
++		c.size, c.mtime, c.hash = st.Size(), st.ModTime(), fileHash(c.path)
++	}
++	c.book.saved = false
++	if idleTimer == nil {
++		idleTimer = time.AfterFunc(cacheIdle, dropIdle)
++	} else {
++		idleTimer.Reset(cacheIdle)
++	}
++}
++
++func dropIdle() {
++	cacheMu.Lock()
++	defer cacheMu.Unlock()
++	dropCacheLocked()
++}
++
++func dropCacheLocked() {
++	if cached == nil {
++		return
++	}
++	cached.book.file.Close()
++	cached = nil
++	debug.FreeOSMemory()
++}
+diff --git c/internal/excel/cache_test.go i/internal/excel/cache_test.go
+new file mode 100644
+index 0000000..c4f3888
+--- /dev/null
++++ i/internal/excel/cache_test.go
+@@ -0,0 +1,147 @@
++package excel
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/xuri/excelize/v2"
++)
++
++func writeBook(t *testing.T, path, value string) {
++	t.Helper()
++	f := excelize.NewFile()
++	f.SetCellValue("Sheet1", "A1", value)
++	if err := f.SaveAs(path); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func readA1(t *testing.T, path string) (string, *ExcelizeExcel) {
++	t.Helper()
++	wb, release, err := OpenFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer release()
++	ws, err := wb.FindSheet("Sheet1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	v, err := ws.GetValue("A1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	return v, wb.(*ExcelizeExcel)
++}
++
++func TestCacheReuseReloadDropAndSave(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "book.xlsx")
++	writeBook(t, path, "one")
++
++	v, b1 := readA1(t, path)
++	_, b2 := readA1(t, path)
++	if v != "one" || b1 != b2 {
++		t.Fatalf("unchanged file should reuse the cached workbook (v=%q, same=%v)", v, b1 == b2)
++	}
++
++	// Changed on disk by someone else: reload.
++	time.Sleep(20 * time.Millisecond)
++	writeBook(t, path, "two")
++	if v, b3 := readA1(t, path); v != "two" || b3 == b1 {
++		t.Fatalf("changed file should be reloaded, got %q", v)
++	}
++
++	// Changed in memory but not saved (a call that failed half way): drop the cache.
++	wb, release, _ := OpenFile(path)
++	ws, _ := wb.FindSheet("Sheet1")
++	ws.SetValue("A1", "unsaved")
++	release()
++	if v, _ := readA1(t, path); v != "two" {
++		t.Fatalf("unsaved change leaked into the next call: %q", v)
++	}
++
++	// Saved: stays cached and the file on disk has the value.
++	wb, release, _ = OpenFile(path)
++	ws, _ = wb.FindSheet("Sheet1")
++	ws.SetValue("A1", "saved")
++	if err := wb.Save(); err != nil {
++		t.Fatal(err)
++	}
++	release()
++	v, b4 := readA1(t, path)
++	_, b5 := readA1(t, path)
++	if v != "saved" || b4 != b5 {
++		t.Fatalf("saved workbook should stay cached (v=%q, same=%v)", v, b4 == b5)
++	}
++	f, err := excelize.OpenFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer f.Close()
++	if disk, _ := f.GetCellValue("Sheet1", "A1"); disk != "saved" {
++		t.Fatalf("disk has %q", disk)
++	}
++
++	// Same bytes under another path (XLSafe's working copy): reuse the parsed workbook, and
++	// saving must write the new path, never the old one.
++	time.Sleep(20 * time.Millisecond)
++	copyPath := filepath.Join(filepath.Dir(path), "copy.xlsx")
++	data, _ := os.ReadFile(path)
++	os.WriteFile(copyPath, data, 0o644)
++	vc, b6 := readA1(t, copyPath)
++	if vc != "saved" || b6 != b5 {
++		t.Fatalf("identical copy should reuse the parsed workbook (v=%q, same=%v)", vc, b6 == b5)
++	}
++	wb, release, _ = OpenFile(copyPath)
++	ws, _ = wb.FindSheet("Sheet1")
++	ws.SetValue("A1", "in copy")
++	if err := wb.Save(); err != nil {
++		t.Fatal(err)
++	}
++	release()
++	if v, _ := readA1(t, copyPath); v != "in copy" {
++		t.Fatalf("copy has %q", v)
++	}
++	orig, _ := excelize.OpenFile(path)
++	if v, _ := orig.GetCellValue("Sheet1", "A1"); v != "saved" {
++		t.Fatalf("saving the reused workbook changed the original file: %q", v)
++	}
++	orig.Close()
++
++	// Several saves in a row on one cached workbook (excelize keeps its parsed sheets after
++	// saving): every edit must reach the file.
++	wb, release, _ = OpenFile(copyPath)
++	ws, _ = wb.FindSheet("Sheet1")
++	ws.SetValue("B1", "first")
++	wb.Save()
++	release()
++	wb, release, _ = OpenFile(copyPath)
++	ws, _ = wb.FindSheet("Sheet1")
++	ws.SetValue("B2", "second")
++	ws.SetFormula("B3", "=B1&B2")
++	wb.Save()
++	release()
++	fresh, _ := excelize.OpenFile(copyPath)
++	for cell, want := range map[string]string{"A1": "in copy", "B1": "first", "B2": "second"} {
++		if v, _ := fresh.GetCellValue("Sheet1", cell); v != want {
++			t.Fatalf("%s = %q after repeated saves, want %q", cell, v, want)
++		}
++	}
++	if f, _ := fresh.GetCellFormula("Sheet1", "B3"); f != "B1&B2" {
++		t.Fatalf("B3 formula %q", f)
++	}
++	fresh.Close()
++
++	// Another file replaces the cached one.
++	other := filepath.Join(filepath.Dir(path), "other.xlsx")
++	writeBook(t, other, "other")
++	if v, _ := readA1(t, other); v != "other" {
++		t.Fatalf("got %q", v)
++	}
++	if cached == nil || cached.path != other {
++		t.Fatal("only the last workbook should be cached")
++	}
++	os.Remove(other)
++}
+diff --git c/internal/excel/excel.go i/internal/excel/excel.go
+index 2b5fb85..f285621 100644
+--- c/internal/excel/excel.go
++++ i/internal/excel/excel.go
+@@ -100,25 +100,16 @@ func OpenFile(absoluteFilePath string) (Excel, func(), error) {
+ 	// disables ScreenUpdating/EnableEvents on whatever Excel is open and does not restore
+ 	// them when the workbook isn't found, leaving the user's Excel blank and unresponsive.
+ 	// XLSafe always works on private copies, so the file-based engine is all we need.
+-	workbook, err := excelize.OpenFile(absoluteFilePath)
++	// XLSafe: opening is lazy (excelize parses a sheet only when it is first used) and the
++	// parsed workbook is kept between calls; see cache.go. Per-sheet fixes run on first use
++	// of each sheet, in ExcelizeExcel.prepare.
++	book, release, err := openCached(absoluteFilePath, func() (*excelize.File, error) {
++		return excelize.OpenFile(absoluteFilePath)
++	})
+ 	if err != nil {
+ 		return nil, func() {}, err
+ 	}
+-	// XLSafe: several excelize operations (CopySheet, MoveSheet, ...) dereference SheetViews
+-	// without a nil check and crash on sheets without <sheetViews>, which is common in files
+-	// not saved by Excel itself. GetSheetView adds the default view where it's missing.
+-	for _, name := range workbook.GetSheetList() {
+-		workbook.GetSheetView(name, 0)
+-		// XLSafe: files written by streaming exporters often omit <dimension>; reads then fail
+-		// with "no range available" and writes with "invalid range format". Rebuild it.
+-		if dim, err := workbook.GetSheetDimension(name); err == nil && dim == "" {
+-			fixSheetDimension(workbook, name)
+-		}
+-	}
+-	excelize := NewExcelizeExcel(workbook)
+-	return excelize, func() {
+-		workbook.Close()
+-	}, nil
++	return book, release, nil
+ }
+ 
+ // BorderType represents border direction
+diff --git c/internal/excel/excel_excelize.go i/internal/excel/excel_excelize.go
+index 75a0ad0..359d970 100644
+--- c/internal/excel/excel_excelize.go
++++ i/internal/excel/excel_excelize.go
+@@ -11,6 +11,33 @@ import (
+ 
+ type ExcelizeExcel struct {
+ 	file *excelize.File
++	// XLSafe: dirty is set by anything that changes the workbook in memory and cleared by a
++	// successful Save; saved says the file on disk was rewritten. See cache.go.
++	dirty bool
++	saved bool
++	// XLSafe: sheets already fixed up by prepare.
++	prepared map[string]bool
++}
++
++// prepare applies XLSafe's per-sheet fixes the first time a sheet is used. Doing this for
++// every sheet when the file is opened forced excelize to parse every sheet, up to 10+ seconds
++// on large workbooks, even when a call only needs one sheet.
++func (e *ExcelizeExcel) prepare(name string) {
++	if e.prepared == nil {
++		e.prepared = map[string]bool{}
++	}
++	if !e.prepared[name] {
++		e.prepared[name] = true
++		// XLSafe: several excelize operations (CopySheet, MoveSheet, ...) dereference SheetViews
++		// without a nil check and crash on sheets without <sheetViews>, which is common in files
++		// not saved by Excel itself. GetSheetView adds the default view where it's missing.
++		e.file.GetSheetView(name, 0)
++		// XLSafe: files written by streaming exporters often omit <dimension>; reads then fail
++		// with "no range available" and writes with "invalid range format". Rebuild it.
++		if dim, err := e.file.GetSheetDimension(name); err == nil && dim == "" {
++			fixSheetDimension(e.file, name)
++		}
++	}
+ }
+ 
+ func NewExcelizeExcel(file *excelize.File) Excel {
+@@ -29,10 +56,12 @@ func (e *ExcelizeExcel) FindSheet(sheetName string) (Worksheet, error) {
+ 	if index < 0 {
+ 		return nil, fmt.Errorf("sheet not found: %s", sheetName)
+ 	}
+-	return &ExcelizeWorksheet{file: e.file, sheetName: sheetName}, nil
++	e.prepare(sheetName)
++	return &ExcelizeWorksheet{file: e.file, sheetName: sheetName, owner: e}, nil
+ }
+ 
+ func (e *ExcelizeExcel) CreateNewSheet(sheetName string) error {
++	e.dirty = true
+ 	_, err := e.file.NewSheet(sheetName)
+ 	if err != nil {
+ 		return fmt.Errorf("failed to create new sheet: %w", err)
+@@ -41,6 +70,7 @@ func (e *ExcelizeExcel) CreateNewSheet(sheetName string) error {
+ }
+ 
+ func (e *ExcelizeExcel) CopySheet(srcSheetName string, destSheetName string) error {
++	e.dirty = true
+ 	srcIndex, err := e.file.GetSheetIndex(srcSheetName)
+ 	if srcIndex < 0 {
+ 		return fmt.Errorf("source sheet not found: %s", srcSheetName)
+@@ -52,6 +82,10 @@ func (e *ExcelizeExcel) CopySheet(srcSheetName string, destSheetName string) err
+ 	if err != nil {
+ 		return fmt.Errorf("failed to create destination sheet: %w", err)
+ 	}
++	// XLSafe: CopySheet/MoveSheet touch the views of other sheets too.
++	for _, name := range e.file.GetSheetList() {
++		e.prepare(name)
++	}
+ 	if err := e.file.CopySheet(srcIndex, destIndex); err != nil {
+ 		return fmt.Errorf("failed to copy sheet: %w", err)
+ 	}
+@@ -66,7 +100,8 @@ func (e *ExcelizeExcel) GetSheets() ([]Worksheet, error) {
+ 	sheetList := e.file.GetSheetList()
+ 	worksheets := make([]Worksheet, len(sheetList))
+ 	for i, sheetName := range sheetList {
+-		worksheets[i] = &ExcelizeWorksheet{file: e.file, sheetName: sheetName}
++		e.prepare(sheetName)
++		worksheets[i] = &ExcelizeWorksheet{file: e.file, sheetName: sheetName, owner: e}
+ 	}
+ 	return worksheets, nil
+ }
+@@ -77,6 +112,7 @@ func (e *ExcelizeExcel) GetSheets() ([]Worksheet, error) {
+ // we ignore this restriction.
+ // https://github.com/qax-os/excelize/blob/v2.9.0/file.go#L71-L73
+ func (w *ExcelizeExcel) Save() error {
++	w.dirty = true // until the write below succeeds
+ 	// XLSafe: excelize writes formulas without cached results. Ask Excel to recalculate the
+ 	// whole workbook when it opens it, otherwise new formulas can show blank/0 until F9.
+ 	// Excel clears this flag the next time the user saves.
+@@ -88,13 +124,27 @@ func (w *ExcelizeExcel) Save() error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	defer file.Close()
+-	return w.file.Write(file)
++	if err := w.file.Write(file); err != nil {
++		file.Close()
++		return err
++	}
++	if err := file.Close(); err != nil {
++		return err
++	}
++	w.dirty, w.saved = false, true
++	return nil
+ }
+ 
+ type ExcelizeWorksheet struct {
+ 	file      *excelize.File
+ 	sheetName string
++	owner     *ExcelizeExcel // XLSafe: to mark the workbook dirty
++}
++
++func (w *ExcelizeWorksheet) touch() {
++	if w.owner != nil {
++		w.owner.dirty = true
++	}
+ }
+ 
+ func (w *ExcelizeWorksheet) Release() {
+@@ -136,6 +186,7 @@ func (w *ExcelizeWorksheet) GetPivotTables() ([]PivotTable, error) {
+ }
+ 
+ func (w *ExcelizeWorksheet) SetValue(cell string, value any) error {
++	w.touch()
+ 	if err := w.file.SetCellValue(w.sheetName, cell, value); err != nil {
+ 		return err
+ 	}
+@@ -146,6 +197,7 @@ func (w *ExcelizeWorksheet) SetValue(cell string, value any) error {
+ }
+ 
+ func (w *ExcelizeWorksheet) SetFormula(cell string, formula string) error {
++	w.touch()
+ 	// XLSafe: OOXML stores formulas without the leading "=" (that's what Excel itself writes).
+ 	// GetFormula adds it back for display.
+ 	formula = strings.TrimPrefix(formula, "=")
+@@ -204,6 +256,7 @@ func (w *ExcelizeWorksheet) CapturePicture(captureRange string) (string, error)
+ }
+ 
+ func (w *ExcelizeWorksheet) AddTable(tableRange, tableName string) error {
++	w.touch()
+ 	enable := true
+ 	if err := w.file.AddTable(w.sheetName, &excelize.Table{
+ 		Range:             tableRange,
+@@ -235,6 +288,7 @@ func (w *ExcelizeWorksheet) GetCellStyle(cell string) (*CellStyle, error) {
+ }
+ 
+ func (w *ExcelizeWorksheet) SetCellStyle(cell string, style *CellStyle) error {
++	w.touch()
+ 	excelizeStyle := convertCellStyleToExcelizeStyle(style)
+ 
+ 	styleID, err := w.file.NewStyle(excelizeStyle)
+diff --git c/internal/tools/excel_write_to_sheet.go i/internal/tools/excel_write_to_sheet.go
+index 39a09c3..04582f3 100644
+--- c/internal/tools/excel_write_to_sheet.go
++++ i/internal/tools/excel_write_to_sheet.go
+@@ -154,10 +154,6 @@ func writeSheet(fileAbsolutePath string, sheetName string, newSheet bool, rangeS
+ 		}
+ 	}
+ 
+-	if err := workbook.Save(); err != nil {
+-		return nil, err
+-	}
+-
+ 	// HTMLテーブルの生成
+ 	// XLSafe: echo at most the first 100 written rows. Echoing a 100,000-row write produced a
+ 	// >10 MB reply, larger than MCP clients accept, and is useless to the model anyway.
+@@ -174,6 +170,11 @@ func writeSheet(fileAbsolutePath string, sheetName string, newSheet bool, rangeS
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	// XLSafe: save after building the echo above. excelize drops its parsed copy of the sheet
++	// when it saves, so reading the echo afterwards parsed a large sheet all over again.
++	if err := workbook.Save(); err != nil {
++		return nil, err
++	}
+ 	html := "<h2>Written Sheet</h2>\n"
+ 	html += *table + "\n"
+ 	html += "<h2>Metadata</h2>\n"

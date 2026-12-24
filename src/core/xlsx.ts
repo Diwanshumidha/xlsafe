@@ -1,9 +1,7 @@
-import fs from "node:fs";
 import { StringDecoder } from "node:string_decoder";
-import { PassThrough } from "node:stream";
-import JSZip from "jszip";
 import { UserError } from "./fsguard.js";
-import { colToNum, numToCol } from "./fill.js";
+import { colToNum, numToCol, shiftFormula } from "./fill.js";
+import { ZipFile } from "./zipfile.js";
 
 /**
  * A small, fast, streaming .xlsx reader for XLSafe's own data tools. Unlike the upstream
@@ -18,10 +16,17 @@ import { colToNum, numToCol } from "./fill.js";
 export interface Cell {
   value: string;
   formula: boolean;
+  /** With rows({detail}): the formula text without '=' (shared formulas expanded), and the style index. */
+  f?: string;
+  s?: number;
 }
 export interface Row {
   row: number;
   cells: Map<number, Cell>; // by 1-based column number
+}
+export interface RawRow {
+  row: number;
+  content: string | null; // the XML between <row ...> and </row>
 }
 export interface SheetRef {
   name: string;
@@ -84,21 +89,22 @@ export { colToNum, numToCol };
 
 export class Book {
   private sst: string[] | null = null;
+  private dateStyles: Set<number> | null = null;
   private constructor(
-    readonly zip: JSZip,
+    readonly zip: ZipFile,
     readonly sheets: SheetRef[],
-    private sstPath: string | null,
+    readonly sstPath: string | null,
+    /** Workbook uses the 1904 date system (old Mac files). */
+    readonly date1904: boolean,
   ) {}
 
   static async open(file: string): Promise<Book> {
-    let zip: JSZip;
-    try {
-      zip = await JSZip.loadAsync(await fs.promises.readFile(file));
-    } catch {
-      throw new UserError("This file couldn't be opened as an .xlsx workbook.");
-    }
-    const wb = (await zip.file("xl/workbook.xml")?.async("string")) ?? "";
-    const rels = (await zip.file("xl/_rels/workbook.xml.rels")?.async("string")) ?? "";
+    return Book.fromZip(await ZipFile.open(file));
+  }
+
+  static fromZip(zip: ZipFile): Book {
+    const wb = zip.text("xl/workbook.xml") ?? "";
+    const rels = zip.text("xl/_rels/workbook.xml.rels") ?? "";
     if (!wb) throw new UserError("This file has no workbook part; it may not be a regular .xlsx file.");
     const targets = new Map<string, string>();
     let sstPath: string | null = null;
@@ -116,9 +122,10 @@ export class Book {
       const name = attr(m[0], "name");
       const rid = /\br:id="([^"]+)"/.exec(m[0])?.[1];
       const p = rid ? targets.get(rid) : undefined;
-      if (name !== undefined && p && /worksheets\//.test(p) && zip.file(p)) sheets.push({ name: decodeXml(name), path: p });
+      if (name !== undefined && p && /worksheets\//.test(p) && zip.has(p)) sheets.push({ name: decodeXml(name), path: p });
     }
-    return new Book(zip, sheets, sstPath ?? (zip.file("xl/sharedStrings.xml") ? "xl/sharedStrings.xml" : null));
+    const date1904 = /<(?:\w+:)?workbookPr\b[^>]*\bdate1904="(1|true)"/.test(wb);
+    return new Book(zip, sheets, sstPath ?? (zip.has("xl/sharedStrings.xml") ? "xl/sharedStrings.xml" : null), date1904);
   }
 
   sheet(name: unknown): SheetRef {
@@ -131,82 +138,131 @@ export class Book {
     throw new UserError(`No sheet named '${name}'. Sheets: ${this.sheets.map((s) => `'${s.name}'`).join(", ")}.`);
   }
 
-  private async strings(): Promise<string[]> {
+  /** The shared-string table, as text. */
+  strings(): string[] {
     if (this.sst) return this.sst;
     const out: string[] = [];
     if (this.sstPath) {
-      const xml = (await this.zip.file(this.sstPath)?.async("string")) ?? "";
+      const xml = this.zip.text(this.sstPath) ?? "";
       const re = /<si>([\s\S]*?)<\/si>|<si\/>/g;
       for (let m; (m = re.exec(xml));) out.push(m[1] ? richText(m[1]) : "");
     }
     return (this.sst = out);
   }
 
+  /** Is cell style `s` (index into cellXfs) a date or time format? */
+  isDateStyle(s: number | undefined): boolean {
+    if (s === undefined) return false;
+    if (!this.dateStyles) {
+      this.dateStyles = new Set();
+      const xml = this.zip.text("xl/styles.xml") ?? "";
+      const custom = new Map<number, string>();
+      for (const m of xml.matchAll(/<numFmt\b[^>]*>/g)) {
+        const id = Number(attr(m[0].slice(7), "numFmtId"));
+        const code = attr(m[0].slice(7), "formatCode");
+        if (code !== undefined) custom.set(id, decodeXml(code));
+      }
+      const xfs = /<cellXfs\b[^>]*>([\s\S]*?)<\/cellXfs>/.exec(xml)?.[1] ?? "";
+      let i = 0;
+      for (const m of xfs.matchAll(/<xf\b[^>]*>/g)) {
+        const id = Number(attr(m[0].slice(3), "numFmtId") ?? 0);
+        if (isDateFormat(id, custom.get(id))) this.dateStyles.add(i);
+        i++;
+      }
+    }
+    return this.dateStyles.has(s);
+  }
+
   /**
    * Stream the rows of one sheet. Only columns in `cols` are parsed (all when omitted).
-   * Stops early once `toRow` is passed.
+   * Stops early once `toRow` is passed. With `detail`, cells also carry their formula text
+   * (shared formulas expanded) and style index.
    */
-  async *rows(sheet: SheetRef, opts: { cols?: Set<number>; fromRow?: number; toRow?: number } = {}): AsyncGenerator<Row> {
-    const sst = await this.strings();
+  async *rows(sheet: SheetRef, opts: { cols?: Set<number>; fromRow?: number; toRow?: number; detail?: boolean } = {}): AsyncGenerator<Row> {
     const from = opts.fromRow ?? 1;
-    const to = opts.toRow ?? Infinity;
-    // JSZip's stream is an old-style stream without async iteration: pipe it into a native one.
-    const src = this.zip.file(sheet.path)!.nodeStream("nodebuffer") as unknown as NodeJS.ReadableStream;
-    const stream = new PassThrough({ highWaterMark: 1 << 20 });
-    src.on("error", (e) => stream.destroy(e));
-    src.pipe(stream);
+    const parser = this.rowParser({ cols: opts.cols, detail: opts.detail });
+    for await (const raw of this.rawRows(sheet, opts.toRow)) {
+      // Shared-formula masters can sit above fromRow, so detail mode parses those rows too.
+      if (raw.row < from && !opts.detail) continue;
+      const cells = parser(raw);
+      if (raw.row >= from) yield { row: raw.row, cells };
+    }
+  }
+
+  /**
+   * Parses the cells of raw rows from one sheet, in order. With `detail`, formulas carry their
+   * text (shared formulas expanded, which needs every row of the sheet passed in, in order).
+   */
+  rowParser(opts: { cols?: Set<number>; detail?: boolean } = {}): (raw: RawRow) => Map<number, Cell> {
+    const sst = this.strings();
+    const shared = opts.detail ? new Map<string, { text: string; row: number; col: number }>() : null;
+    return (raw) => (raw.content ? parseCells(raw.content, raw.row, sst, opts.cols, shared) : new Map());
+  }
+
+  /** The rows of one sheet as unparsed XML, streamed. Stops once `toRow` is passed. */
+  async *rawRows(sheet: SheetRef, toRow = Infinity): AsyncGenerator<RawRow> {
     const dec = new StringDecoder("utf8");
     let buf = "";
     let lastRow = 0;
     let first = true;
     const rowRe = /<row\b([^>]*?)(\/>|>([\s\S]*?)<\/row>)/g;
-    const parse = function* (seg: string): Generator<Row | "stop"> {
+    const parse = function* (seg: string): Generator<RawRow | "stop"> {
       rowRe.lastIndex = 0;
       for (let m; (m = rowRe.exec(seg));) {
         const r = Number(attr(m[1], "r") ?? lastRow + 1);
         lastRow = r;
-        if (r < from) continue;
-        if (r > to) {
+        if (r > toRow) {
           yield "stop";
           return;
         }
-        const cells = m[3] ? parseCells(m[3], sst, opts.cols) : new Map<number, Cell>();
-        yield { row: r, cells };
+        yield { row: r, content: m[3] ?? null };
       }
     };
-    try {
-      for await (const chunk of stream as AsyncIterable<Buffer>) {
-        buf += dec.write(chunk);
-        if (first) {
-          first = false;
-          if (/<\w+:worksheet\b/.test(buf)) throw new UserError(PREFIXED);
-        }
-        const cut = buf.lastIndexOf("<row");
-        if (cut <= 0) continue;
-        for (const r of parse(buf.slice(0, cut))) {
-          if (r === "stop") return;
-          yield r;
-        }
-        buf = buf.slice(cut);
+    for await (const chunk of this.zip.stream(sheet.path)) {
+      buf += dec.write(chunk);
+      if (first) {
+        first = false;
+        if (/<\w+:worksheet\b/.test(buf)) throw new UserError(PREFIXED);
       }
-      buf += dec.end();
-      for (const r of parse(buf)) {
+      const cut = buf.lastIndexOf("<row");
+      if (cut <= 0) continue;
+      for (const r of parse(buf.slice(0, cut))) {
         if (r === "stop") return;
         yield r;
       }
-    } finally {
-      src.unpipe(stream);
-      src.pause();
-      stream.destroy();
+      buf = buf.slice(cut);
+    }
+    buf += dec.end();
+    for (const r of parse(buf)) {
+      if (r === "stop") return;
+      yield r;
     }
   }
+}
+
+/** Built-in date/time formats, or a custom code with date/time parts outside quotes and brackets. */
+export function isDateFormat(id: number, code?: string): boolean {
+  if ((id >= 14 && id <= 22) || (id >= 27 && id <= 36) || (id >= 45 && id <= 47) || (id >= 50 && id <= 58)) return true;
+  if (!code) return false;
+  const bare = code
+    .split(";")[0]
+    .replace(/"[^"]*"/g, "")
+    .replace(/\\./g, "")
+    .replace(/\[(?!h\]|m\]|s\]|hh\]|mm\]|ss\])[^\]]*\]/gi, "");
+  return /[dmyhs]/i.test(bare) && !/^general$/i.test(bare.trim());
 }
 
 const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
 
 export const PREFIXED = "This sheet is stored in an XML layout XLSafe's fast tools don't support. Use read_sheet and write_to_sheet instead.";
 
-function parseCells(xml: string, sst: string[], cols?: Set<number>): Map<number, Cell> {
+function parseCells(
+  xml: string,
+  row: number,
+  sst: string[],
+  cols: Set<number> | undefined,
+  shared: Map<string, { text: string; row: number; col: number }> | null,
+): Map<number, Cell> {
   const out = new Map<number, Cell>();
   let col = 0;
   cellRe.lastIndex = 0;
@@ -227,8 +283,36 @@ function parseCells(xml: string, sst: string[], cols?: Set<number>): Map<number,
       if (v !== undefined) {
         if (t === "s") value = sst[Number(v)] ?? "";
         else if (t === "b") value = v === "1" ? "TRUE" : "FALSE";
-        else value = decodeXml(v);
+        else if (t === undefined || t === "n") {
+          // Stored as text like 0.63159685013596101 or 1.0E-3: show it the way Excel does.
+          const n = Number(v);
+          value = v.trim() !== "" && Number.isFinite(n) ? String(n) : decodeXml(v);
+        } else value = decodeXml(v);
       }
+    }
+    if (shared) {
+      const s = attr(attrs, "s");
+      let f: string | undefined;
+      if (formula) {
+        const fm = /<f\b([^>]*?)(?:\/>|>([\s\S]*?)<\/f>)/.exec(inner);
+        const fa = fm?.[1] ?? "";
+        f = fm?.[2] !== undefined ? decodeXml(fm[2]) : undefined;
+        if (attr(fa, "t") === "shared") {
+          const si = attr(fa, "si") ?? "";
+          if (f) shared.set(si, { text: f, row, col });
+          else {
+            const master = shared.get(si);
+            try {
+              f = master ? shiftFormula(master.text, row - master.row, col - master.col) : undefined;
+            } catch {
+              f = undefined;
+            }
+          }
+        }
+      }
+      if (value === "" && !formula) continue;
+      out.set(col, { value, formula, f: formula ? (f ?? "") : undefined, s: s === undefined ? undefined : Number(s) });
+      continue;
     }
     if (value === "" && !formula) continue;
     out.set(col, { value, formula });

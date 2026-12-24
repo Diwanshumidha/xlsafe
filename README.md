@@ -91,13 +91,30 @@ XLSafe runs `tailscale funnel` in foreground mode on port 443. The Funnel exists
 
 ## Large files
 
-Tested with 100,000 rows × 10 columns (5 MB): every operation takes 3 to 14 seconds (well under the tunnel's 100-second limit), including filling a formula into all 100,000 rows. The Review-page diff streams through the files (about 4 s, under 500 MB peak with 100k changed cells). Claude reads large sheets in pages of 4,000 cells and is told to use formulas and `fill_formula` rather than reading or writing every row.
+Benchmarked on two generated workbooks: **wide**, 31 MB (a 20,000-row × 190-column register with formula columns, plus a 6,000-row sheet), and **tall**, 19 MB (a 200,000-row × 12-column register, plus a 20,000-row sheet). Every tool was run once, in a realistic order, through the real engine and HTTP server. Seconds per call:
 
-For really large workbooks the upstream engine is the bottleneck: it loads the whole workbook for every call. On a real-world 28 MB workbook (about 210 MB unzipped, with one sheet of about 17,000 rows × 190 columns) each `read_sheet` took about 14 s, each write about 29 s, and the engine peaked at about 4 GB of memory. XLSafe's own data tools (`find_columns`, `read_columns`, `match_rows`, `review_matches`, `assign_ids`) avoid it:
+| Tool | Wide | Tall |
+|---|---|---|
+| `describe_sheets` (first call on a file) | 20 | 15 |
+| `read_sheet` (any later read) | <0.1 | <0.1 |
+| `find_columns` | 1.7–5.3 | 1.6–2.8 |
+| `read_columns` | 0.2 | 0.1–0.3 |
+| `match_rows` (16,000 × 5,143 / 160,000 × 17,143 rows) | 4.5 | 8.3 |
+| `assign_ids` (1,976 / 6,708 cells) | 3.4 | 2.6 |
+| `write_to_sheet`, `format_range`, `create_table`, `copy_sheet` | 4.5–5 | 3.7–4.5 |
+| `fill_formula` (20,000 / 200,000 cells) | 5 | 6 |
+| Review screen (75,859 / 362,957 changed cells) | 7.8 | 6 |
 
-- **Reading** streams one sheet's XML and parses only the requested columns: that whole sheet in about 4 s and 150 MB.
-- **Matching** happens inside XLSafe, so Claude sees counts, the weakest matches and the borderline cases rather than thousands of rows. Matching that sheet against a 5,500-row list, within the same location, took about 4 s.
-- **Writing IDs** (`assign_ids`) edits only the target sheets' XML in the working copy and copies every other part of the file byte for byte. It only fills cells that look empty and have no formula, and it writes nothing at all if any target cell is refused, so a pair never ends up with an ID on one side only. Writing 220 cells into that workbook took about 8 s.
+Every call is well under the tunnel's 100-second limit. The engine uses about 2–3.5 GB of memory on these files and XLSafe itself under 650 MB.
+
+Why it's fast:
+
+- **The engine keeps the workbook parsed between calls** (see the patches below). Only the first call on a file pays for parsing, and only for the sheets it touches. Each write then costs about one save.
+- **XLSafe's own data tools don't use the engine.** `find_columns`, `read_columns`, `match_rows`, `review_matches` and `assign_ids` stream one sheet's XML through native zlib and parse only the columns asked for.
+- **`assign_ids` edits the sheet XML in the working copy directly.** Every other part of the file is copied byte for byte. It fills only cells that look empty and have no formula, and writes nothing if any target cell is refused, so a pair never gets an ID on one side only.
+- **The Review screen skips every sheet and row whose stored XML is unchanged**, and walks changed sheets in step, so memory stays flat.
+
+Claude is told to read large sheets in pages, to use `find_columns` / `read_columns` for tall sheets and `match_rows` for matching, and to use formulas and `fill_formula` rather than reading or writing every row.
 
 ## Patched excel-mcp-server
 
@@ -113,7 +130,15 @@ XLSafe ships its own build of excel-mcp-server v0.12.0 with `third_party/excel-m
 - **Missing used range rebuilt.** Files from streaming exporters often omit `<dimension>`; reads then failed with "no range available". It's recomputed when the file is opened.
 - **Write echo capped at 100 rows.** Echoing a 100,000-row write produced a reply over the 10 MB MCP message limit.
 
-`npm run build-excel-server` clones the pinned upstream commit, verifies it, applies the patch, and builds `vendor/win/excel-mcp-server.exe` (plus the host OS). It needs Go 1.23 or newer.
+`third_party/excel-mcp-server/xlsafe-cache.patch` makes large workbooks practical:
+
+- **The last workbook stays parsed between calls.** It is reused while the file on disk is unchanged (same size and modification time), or when a new path holds the same bytes, as XLSafe's working copy does at first. A call that changes the workbook in memory without saving it drops the cache, so memory never drifts from disk. After 10 idle minutes the workbook is dropped and its memory returned to the system.
+- **Lazy opening.** The per-sheet fixes above now run the first time each sheet is used, rather than on every sheet at open, which forced every sheet to be parsed.
+- **`write_to_sheet` builds its reply before saving.**
+
+`third_party/excel-mcp-server/excelize-keep-sheets.patch` is applied to the vendored excelize library. excelize drops its parsed sheets when it saves, which meant parsing a 100 MB sheet again (about 8 s) on the next call; with the workbook kept open between calls, it keeps them.
+
+`npm run build-excel-server` clones the pinned upstream commit, verifies it, applies the patches (vendoring the checksum-verified Go dependencies so excelize can be patched), runs the cache tests, and builds `vendor/win/excel-mcp-server.exe` (plus the host OS). It needs Go 1.23 or newer and network access to the Go module proxy.
 
 ## Development
 

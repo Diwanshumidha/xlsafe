@@ -4,8 +4,8 @@ import type { AuditLog } from "./audit.js";
 import { isOpenInExcel, sha256File } from "./fileops.js";
 import { FolderGuard, ResolvedFile, UserError } from "./fsguard.js";
 import { matchRecords, MatchMode, MatchRecord, normalize, similarity } from "./match.js";
-import { Book, Cell, numToCol, parseCol, SheetRef } from "./xlsx.js";
-import { CellEdit, writeEmptyCells } from "./xlpatch.js";
+import { Book, Cell, encodeXml, numToCol, parseCol, splitRef } from "./xlsx.js";
+import { CellEdit, WorkbookPatch } from "./xlpatch.js";
 import type { Workspace } from "./workspace.js";
 
 /**
@@ -164,7 +164,7 @@ export class DataTools {
         name: "assign_ids",
         description:
           "Write a new unique ID into both rows of each matched pair from match_rows, e.g. AST-02930, AST-02931... IDs are prefix + a zero-padded number counting up from " +
-          "startNumber; any number already used anywhere in either sheet is skipped, so IDs never repeat. Only empty, non-formula cells are written; others are reported. " +
+          "startNumber; any number already used in either sheet (or anywhere in the workbook's shared text) is skipped, so IDs never repeat. Only empty, non-formula cells are written; others are reported. " +
           "By default only confident pairs are used: add borderline pairs you checked with accept, drop pairs with reject (each as [leftRow, rightRow]). " +
           "Edits a safe working copy; needs the user's approval.",
         inputSchema: {
@@ -573,39 +573,33 @@ export class DataTools {
     if ((await sha256File(readPath)) !== plan.hash) {
       throw new UserError(`'${plan.aiPath}' changed after match_rows (${plan.id}); row numbers may have moved. Run match_rows again.`);
     }
-    const book = await Book.open(readPath);
-    const ls = book.sheet(plan.left.sheet),
-      rs = book.sheet(plan.right.sheet);
+    const wb = await WorkbookPatch.open(readPath);
+    const ls = wb.book.sheet(plan.left.sheet),
+      rs = wb.book.sheet(plan.right.sheet);
+    if (ls.path === rs.path && leftCol === rightCol) throw new UserError("Left and right are the same sheet and column.");
 
-    // Numbers already used anywhere in either sheet, and the state of the target cells.
-    const idRe = new RegExp("^" + prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(\\d+)$");
+    // Numbers already used: any matching text in the shared-string table (so anywhere in the
+    // workbook) and any inline or formula text in the two sheets.
+    const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const idRe = new RegExp("^\\s*" + esc(prefix) + "(\\d+)\\s*$");
     const used = new Set<number>();
-    const wantL = new Set(pairs.map((p) => p[0])),
-      wantR = new Set(pairs.map((p) => p[1]));
+    for (const t of wb.book.strings()) {
+      const m = idRe.exec(t);
+      if (m) used.add(Number(m[1]));
+    }
+    const xmlRe = new RegExp(">\\s*" + esc(encodeXml(prefix)) + "(\\d+)\\s*<", "g");
+    for (const path of new Set([ls.path, rs.path])) for (const m of wb.sheetXml(path).matchAll(xmlRe)) used.add(Number(m[1]));
+
+    // Target cells that can't be filled (not empty, or a formula), found by a dry run of the write.
     const blocked = new Map<string, string>(); // "L:row" / "R:row" -> reason
-    const scan = async (s: SheetRef, tag: string, col: number, want: Set<number>) => {
-      for await (const r of book.rows(s)) {
-        for (const c of r.cells.values()) {
-          const m = idRe.exec(c.value.trim());
-          if (m) used.add(Number(m[1]));
-        }
-        if (want.has(r.row)) {
-          const c = r.cells.get(col);
-          if (c?.formula) blocked.set(`${tag}:${r.row}`, `${numToCol(col)}${r.row} has a formula`);
-          else if (c?.value.trim()) blocked.set(`${tag}:${r.row}`, `${numToCol(col)}${r.row} already holds '${c.value.slice(0, 40)}'`);
-        }
-      }
-    };
-    await scan(ls, "L", leftCol, wantL);
-    if (rs.path === ls.path) {
-      if (leftCol === rightCol) throw new UserError("Left and right are the same sheet and column.");
-      // Same sheet: the right side's target cells were not checked in the first pass.
-      for await (const r of book.rows(rs, { cols: new Set([rightCol]) })) {
-        const c = r.cells.get(rightCol);
-        if (wantR.has(r.row) && (c?.formula || c?.value.trim())) blocked.set(`R:${r.row}`, `${numToCol(rightCol)}${r.row} is not empty`);
-      }
-    } else {
-      await scan(rs, "R", rightCol, wantR);
+    const probe: CellEdit[] = pairs.flatMap(([l, r]) => [
+      { sheet: ls.path, row: l, col: leftCol, value: "" },
+      { sheet: rs.path, row: r, col: rightCol, value: "" },
+    ]);
+    for (const x of wb.check(probe).skipped) {
+      const ref = splitRef(x.cell)!;
+      if (x.sheet === ls.path && ref.col === leftCol) blocked.set(`L:${ref.row}`, `${x.cell} ${x.reason}`);
+      if (x.sheet === rs.path && ref.col === rightCol) blocked.set(`R:${ref.row}`, `${x.cell} ${x.reason}`);
     }
 
     const skipped: string[] = [];
@@ -645,16 +639,17 @@ export class DataTools {
     if ((await sha256File(wc.workPath)) !== plan.hash) {
       throw new UserError(`'${plan.aiPath}' changed after match_rows (${plan.id}). Run match_rows again.`);
     }
-    const res = await writeEmptyCells(wc.workPath, edits, { allOrNothing: true });
-    if (!res.saved) {
+    // The working copy has the same bytes as the file just checked (hash above), so the
+    // in-memory workbook is patched and saved over it directly.
+    const res = wb.apply(edits);
+    if (res.skipped.length) {
       const cells = res.skipped
         .slice(0, 15)
         .map((s) => `${s.cell} (${s.reason})`)
         .join(", ");
-      throw new UserError(
-        `Nothing was written: ${res.skipped.length} target cells can't be filled, e.g. ${cells}. Run match_rows again and reject those pairs.`,
-      );
+      throw new UserError(`Nothing was written: ${res.skipped.length} target cells can't be filled, e.g. ${cells}. Run match_rows again.`);
     }
+    await wb.save(wc.workPath);
     this.d.workspace.markEdited(wc);
     this.d.onChange();
     this.plans.delete(plan.id); // row state changed; a fresh match is needed for more

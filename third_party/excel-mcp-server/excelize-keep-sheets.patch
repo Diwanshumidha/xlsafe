@@ -1,0 +1,18 @@
+diff --git i/sheet.go w/sheet.go
+index 7181b2a..124e743 100644
+--- i/sheet.go
++++ w/sheet.go
+@@ -181,11 +181,8 @@ func (f *File) workSheetWriter() {
+ 			// reusing buffer
+ 			_ = encoder.Encode(sheet)
+ 			f.saveFileList(p.(string), replaceRelationshipsBytes(f.replaceNameSpaceBytes(p.(string), buffer.Bytes())))
+-			_, ok := f.checked.Load(p.(string))
+-			if ok {
+-				f.Sheet.Delete(p.(string))
+-				f.checked.Delete(p.(string))
+-			}
++			// XLSafe: keep the parsed sheet after saving. XLSafe keeps the workbook open between
++			// calls, and dropping it meant parsing a large sheet again (seconds) on the next call.
+ 			buffer.Reset()
+ 		}
+ 		return true
