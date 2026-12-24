@@ -2,13 +2,13 @@ import { UserError } from "./fsguard.js";
 
 export const MAX_FILL_CELLS = 200_000;
 
-function colToNum(col: string): number {
+export function colToNum(col: string): number {
   let n = 0;
   for (const ch of col.toUpperCase()) n = n * 26 + ch.charCodeAt(0) - 64;
   return n;
 }
 
-function numToCol(n: number): string {
+export function numToCol(n: number): string {
   let s = "";
   for (; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s;
   return s;

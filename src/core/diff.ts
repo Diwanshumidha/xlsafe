@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import ExcelJS from "exceljs";
 import JSZip from "jszip";
+import { Book, Cell, RawRow } from "./xlsx.js";
+import { ZipFile } from "./zipfile.js";
 
 export interface CellChange {
   sheet: string;
@@ -65,7 +67,12 @@ async function sheetNames(file: string): Promise<Map<number, string>> {
 }
 
 function decodeXml(s: string): string {
-  return s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+  return s
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
 }
 
 /** Stream every non-empty row as display strings, one sheet at a time. */
@@ -95,6 +102,116 @@ async function* streamRows(file: string, names: Map<number, string>): AsyncGener
  * workbooks of hundreds of thousands of rows.
  */
 export async function diffWorkbooks(beforePath: string, afterPath: string): Promise<DiffResult> {
+  try {
+    return await fastDiff(beforePath, afterPath);
+  } catch {
+    // Unusual files (zip64, prefixed XML...): the slower ExcelJS comparison handles them.
+    return slowDiff(beforePath, afterPath);
+  }
+}
+
+/**
+ * Value/formula-level comparison with XLSafe's own reader. Sheets whose stored XML is
+ * byte-identical in both files are skipped without being read (when the shared-string table
+ * only grew, so the same XML still means the same text). Changed sheets are walked row by row
+ * in step, so memory stays flat however large they are.
+ */
+export async function fastDiff(beforePath: string, afterPath: string): Promise<DiffResult> {
+  const [za, zb] = await Promise.all([ZipFile.open(beforePath), ZipFile.open(afterPath)]);
+  const A = Book.fromZip(za),
+    B = Book.fromZip(zb);
+  const aNames = A.sheets.map((x) => x.name),
+    bNames = B.sheets.map((x) => x.name);
+  const res: DiffResult = {
+    sheetsAdded: bNames.filter((n) => !aNames.includes(n)),
+    sheetsRemoved: aNames.filter((n) => !bNames.includes(n)),
+    changes: [],
+    truncated: false,
+    totalChanges: 0,
+  };
+  const sa = A.strings(),
+    sb = B.strings();
+  const sstGrewOnly = sa.length <= sb.length && sa.every((t, i) => t === sb[i]);
+  const record = (sheet: string, cell: string, x: string, y: string) => {
+    res.totalChanges++;
+    if (res.changes.length < MAX_CHANGES) res.changes.push({ sheet, cell, before: x, after: y });
+    else res.truncated = true;
+  };
+  for (const sb_ of B.sheets) {
+    const sa_ = A.sheets.find((x) => x.name === sb_.name);
+    if (!sa_) {
+      // A new sheet: list what's in it, like the ExcelJS comparison does.
+      for await (const r of B.rows(sb_, { detail: true })) {
+        for (const c of [...r.cells.keys()].sort((p, q) => p - q)) {
+          const after = display(B, r.cells.get(c));
+          if (after !== "") record(sb_.name, colName(c) + r.row, "", after);
+        }
+      }
+      continue;
+    }
+    const ea = za.entry(sa_.path),
+      eb = zb.entry(sb_.path);
+    if (sstGrewOnly && ea && eb && ea.crc === eb.crc && ea.size === eb.size) continue;
+    // Walk both versions in step. A row whose XML is identical on both sides holds the same
+    // values (the shared strings only grew), so it isn't parsed; rows with shared formulas are,
+    // because later rows' formulas are written relative to them.
+    const ia = A.rawRows(sa_)[Symbol.asyncIterator]();
+    const ib = B.rawRows(sb_)[Symbol.asyncIterator]();
+    const pa = A.rowParser({ detail: true }),
+      pb = B.rowParser({ detail: true });
+    const none = new Map<number, Cell>();
+    const cmp = (row: number, x: Map<number, Cell>, y: Map<number, Cell>) => {
+      const cols = new Set([...x.keys(), ...y.keys()]);
+      for (const c of [...cols].sort((p, q) => p - q)) {
+        const before = display(A, x.get(c)),
+          after = display(B, y.get(c));
+        if (before !== after) record(sb_.name, colName(c) + row, before, after);
+      }
+    };
+    // Only a shared formula's first cell holds its text; rows of followers alone needn't be parsed.
+    const masterRe = /<f\b[^>]*\bt="shared"[^>]*>[^<]/;
+    const sharedIn = (r: RawRow) => r.content !== null && r.content.indexOf('t="shared"') >= 0 && masterRe.test(r.content);
+    let ra = await ia.next(),
+      rb = await ib.next();
+    while (!ra.done || !rb.done) {
+      if (rb.done || (!ra.done && ra.value.row < rb.value.row)) {
+        cmp(ra.value.row, pa(ra.value), none);
+        ra = await ia.next();
+      } else if (ra.done || rb.value.row < ra.value.row) {
+        cmp(rb.value.row, none, pb(rb.value));
+        rb = await ib.next();
+      } else {
+        const same = sstGrewOnly && ra.value.content === rb.value.content;
+        if (!same || sharedIn(ra.value) || sharedIn(rb.value)) {
+          const x = pa(ra.value),
+            y = pb(rb.value);
+          if (!same) cmp(ra.value.row, x, y);
+        }
+        ra = await ia.next();
+        rb = await ib.next();
+      }
+    }
+  }
+  res.changes.sort((p, q) => p.sheet.localeCompare(q.sheet) || rowCol(p.cell) - rowCol(q.cell));
+  if (res.totalChanges === 0 && !res.sheetsAdded.length && !res.sheetsRemoved.length) {
+    res.note = "No value or formula changes. There may be formatting-only changes; open the copy in Excel to check.";
+  }
+  return res;
+}
+
+/** Same display rules as the ExcelJS comparison: formulas as '=...', dates as ISO dates. */
+function display(book: Book, c: Cell | undefined): string {
+  if (!c) return "";
+  if (c.formula) return "=" + (c.f || c.value);
+  if (book.isDateStyle(c.s) && /^-?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(c.value)) {
+    const serial = Number(c.value) + (book.date1904 ? 1462 : 0);
+    const ms = Math.round((serial - 25569) * 86400000);
+    if (Number.isFinite(ms)) return new Date(ms).toISOString().replace("T00:00:00.000Z", "");
+  }
+  return c.value;
+}
+
+export async function slowDiff(beforePath: string, afterPath: string): Promise<DiffResult> {
   const [aNames, bNames] = await Promise.all([sheetNames(beforePath), sheetNames(afterPath)]);
   const aSheets = [...aNames.values()];
   const bSheets = [...bNames.values()];
