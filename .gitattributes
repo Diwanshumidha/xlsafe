@@ -1,0 +1,2 @@
+# Patches must keep LF endings so they apply on Windows too (the build clones upstream with LF).
+*.patch text eol=lf

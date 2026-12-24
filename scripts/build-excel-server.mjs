@@ -23,7 +23,8 @@ const work = fs.mkdtempSync(path.join(os.tmpdir(), "xlsafe-excel-server-"));
 const run = (cmd, args, opts = {}) => execFileSync(cmd, args, { stdio: "inherit", ...opts });
 
 try {
-  run("git", ["clone", "--quiet", "--depth", "1", "--branch", TAG, REPO, work]);
+  // LF endings on every OS, so the patches (kept LF by .gitattributes) apply on Windows too.
+  run("git", ["-c", "core.autocrlf=false", "clone", "--quiet", "--depth", "1", "--branch", TAG, REPO, work]);
   const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: work }).toString().trim();
   if (head !== COMMIT) throw new Error(`Tag ${TAG} points to ${head}, expected ${COMMIT}. Refusing to build.`);
   for (const patch of patches) run("git", ["apply", "-p1", patch], { cwd: work });
