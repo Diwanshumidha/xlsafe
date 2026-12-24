@@ -5,6 +5,7 @@ import { FolderGuard, pathKey, ResolvedFile, UserError } from "./fsguard.js";
 import type { Upstream } from "./upstream.js";
 import type { Workspace } from "./workspace.js";
 import { buildFill, MAX_FILL_CELLS } from "./fill.js";
+import { DataTools } from "./datatools.js";
 
 export type ApprovalDecision = "file" | "all" | "deny";
 export interface ApprovalRequest {
@@ -31,7 +32,8 @@ export const SERVER_INSTRUCTIONS = `You are connected to XLSafe, which gives you
 - Reading is always allowed. Editing needs the user's approval: call request_edit_access (or just call an editing tool and the user will be asked).
 - You never edit the user's real files. Every edit goes to a private working copy; the user reviews the changes in the XLSafe app and decides whether to apply them. Tell the user to open XLSafe to review and apply when you are done.
 - Reads show your own pending edits once you have edited a file.
-- Large sheets (thousands of rows): don't read everything. Use describe_sheets for the size, read the header and a sample, and read specific ranges. For totals and statistics, write formulas (SUM, SUMIFS, COUNTIFS, AVERAGEIFS...) into cells and read the result. For a calculated column, use fill_formula instead of writing every row.
+- Large sheets (thousands of rows): don't read everything. Use find_columns to find the right columns by header (it also shows how full each column is and which values repeat), and read_columns for compact, paged reads of just the columns you need: both are much faster than describe_sheets and read_sheet on big files. For totals and statistics, write formulas (SUM, SUMIFS, COUNTIFS, AVERAGEIFS...) into cells and read the result. For a calculated column, use fill_formula instead of writing every row.
+- Matching rows between two lists (reconciliations, register vs. verification, giving matched items a shared ID): use match_rows, check the weakest and borderline pairs with review_matches, then assign_ids. Don't try to match thousands of rows by reading them yourself. Before matching, confirm the column letters with find_columns, and tell the user if the request names a column that doesn't fit (e.g. it holds quantities, not IDs) or two columns share the same header.
 - Values you read back are computed by a built-in engine that doesn't support array arithmetic inside functions (e.g. SUMPRODUCT(A2:A9,1-B2:B9) shows #VALUE!). Excel calculates those correctly when the file is opened; prefer SUMIFS/COUNTIFS-style formulas when you need to read the result yourself.`;
 
 interface Deps {
@@ -49,8 +51,18 @@ export class ToolLayer {
   private approvedAll = false;
   private approved = new Set<string>();
   private queue: Promise<unknown> = Promise.resolve();
+  private data: DataTools;
 
-  constructor(private d: Deps) {}
+  constructor(private d: Deps) {
+    this.data = new DataTools({
+      guard: d.guard,
+      workspace: d.workspace,
+      audit: d.audit,
+      maxBytes: d.maxBytes,
+      approve: (f, reason) => this.ensureApproved(f, reason),
+      onChange: d.onChange,
+    });
+  }
 
   listTools(): Tool[] {
     const builtins: Tool[] = [
@@ -106,7 +118,7 @@ export class ToolLayer {
         annotations: { readOnlyHint: isRead, destructiveHint: !isRead },
       } as Tool;
     });
-    return [...builtins, ...proxied];
+    return [...builtins, ...this.data.tools(), ...proxied];
   }
 
   async call(name: string, rawArgs: Record<string, unknown> | undefined): Promise<CallToolResult> {
@@ -119,6 +131,14 @@ export class ToolLayer {
           return this.status();
         case "fill_formula":
           return await this.fill(args);
+        case "find_columns":
+        case "read_columns":
+        case "match_rows":
+        case "review_matches":
+        case "assign_ids": {
+          const res = await this.data.call(name, args);
+          return { ...res, content: res.content.map((c) => (c.type === "text" ? { ...c, text: capText(this.scrub(c.text, [])) } : c)) };
+        }
         case "request_edit_access": {
           const f = this.d.guard.resolve(args.file, this.d.maxBytes);
           const ok = await this.ensureApproved(f, String(args.reason ?? "").slice(0, 500) || "(no reason given)");

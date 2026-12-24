@@ -45,6 +45,11 @@ Claude ──HTTPS──► Cloudflare tunnel ──► 127.0.0.1:47821/mcp/<sec
 | `request_edit_access(file, reason)` | Shows the approval pop-up |
 | `fill_formula(file, sheetName, range, formula)` | Fill one formula down or across a range like Excel's fill handle, expanded locally (up to 200,000 cells per call). Needs approval |
 | `get_status()` | Which files are approved and which have pending edits |
+| `find_columns(file, sheetName, headers?)` | Profile a sheet's columns fast: header row, column letters, how full each column is, formulas, repeated values; warns when two columns share a header |
+| `read_columns(file, sheetName, columns, fromRow?, limit?, onlyEmpty?, onlyFilled?)` | Compact, paged read of just the chosen columns (tab-separated, with row numbers) |
+| `match_rows(file, left, right, keys, mode?, threshold?, minScore?)` | Match rows between two sheets one-to-one (exact, normalized or fuzzy), optionally only within the same group such as location. Returns confident, borderline and unmatched rows; writes nothing |
+| `review_matches(matchId, show, offset?, limit?, group?)` | Page through a match result |
+| `assign_ids(matchId, leftColumn, rightColumn, prefix, startNumber, digits?, accept?, reject?)` | Write a new unique ID (e.g. `AST-02930`) into both rows of each matched pair. Numbers already used anywhere in either sheet are skipped; only empty, non-formula cells are written. Needs approval |
 | `describe_sheets`, `read_sheet` | Read. Uses the working copy if one exists, otherwise a read-only snapshot |
 | `write_to_sheet`, `format_range`, `create_table`, `copy_sheet` | Edit the working copy. Needs approval |
 
@@ -87,6 +92,12 @@ XLSafe runs `tailscale funnel` in foreground mode on port 443. The Funnel exists
 ## Large files
 
 Tested with 100,000 rows × 10 columns (5 MB): every operation takes 3 to 14 seconds (well under the tunnel's 100-second limit), including filling a formula into all 100,000 rows. The Review-page diff streams through the files (about 4 s, under 500 MB peak with 100k changed cells). Claude reads large sheets in pages of 4,000 cells and is told to use formulas and `fill_formula` rather than reading or writing every row.
+
+For really large workbooks the upstream engine is the bottleneck: it loads the whole workbook for every call. On a real-world 28 MB workbook (about 210 MB unzipped, with one sheet of about 17,000 rows × 190 columns) each `read_sheet` took about 14 s, each write about 29 s, and the engine peaked at about 4 GB of memory. XLSafe's own data tools (`find_columns`, `read_columns`, `match_rows`, `review_matches`, `assign_ids`) avoid it:
+
+- **Reading** streams one sheet's XML and parses only the requested columns: that whole sheet in about 4 s and 150 MB.
+- **Matching** happens inside XLSafe, so Claude sees counts, the weakest matches and the borderline cases rather than thousands of rows. Matching that sheet against a 5,500-row list, within the same location, took about 4 s.
+- **Writing IDs** (`assign_ids`) edits only the target sheets' XML in the working copy and copies every other part of the file byte for byte. It only fills cells that look empty and have no formula, and it writes nothing at all if any target cell is refused, so a pair never ends up with an ID on one side only. Writing 220 cells into that workbook took about 8 s.
 
 ## Patched excel-mcp-server
 
