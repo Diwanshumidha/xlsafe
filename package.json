@@ -1,7 +1,7 @@
 {
   "name": "xlsafe",
   "productName": "XLSafe",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Let an AI assistant safely edit copies of your Excel files.",
   "main": "dist/main/main.js",
   "author": "Diwanshu <saidiwanshu1880@gmail.com>",
