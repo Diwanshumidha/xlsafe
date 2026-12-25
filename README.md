@@ -50,6 +50,11 @@ Claude ──HTTPS──► Cloudflare tunnel ──► 127.0.0.1:47821/mcp/<sec
 | `match_rows(file, left, right, keys, mode?, threshold?, minScore?)` | Match rows between two sheets one-to-one (exact, normalized or fuzzy), optionally only within the same group such as location. Returns confident, borderline and unmatched rows; writes nothing |
 | `review_matches(matchId, show, offset?, limit?, group?)` | Page through a match result |
 | `assign_ids(matchId, leftColumn, rightColumn, prefix, startNumber, digits?, accept?, reject?)` | Write a new unique ID (e.g. `AST-02930`) into both rows of each matched pair. Numbers already used anywhere in either sheet are skipped; only empty, non-formula cells are written. Needs approval |
+| `check_column(file, sheetName, column, firstRow, lastRow?, pattern?)` | Data-quality check of one column: blanks, duplicates with their rows, values differing only in case or spacing, numbers stored as text, extra spaces, placeholders like `NA`, error values, value shapes (e.g. `AAA-99999`) and values not matching a pattern |
+| `write_column(file, sheetName, column, startRow + values \| rows)` | Bulk-write thousands of values into one column by row number. Numbers stay numbers, text stays text; only empty, non-formula cells are written. Refuses formulas and columns far past the data. Needs approval |
+| `lookup_column(file, target, source, mode?, write?)` | VLOOKUP-style: bring a value across from another sheet by a shared key (one or more columns). Previews first; never fills a key the source lists twice with different values, and reports target cells that already hold a different value. Needs approval to write |
+| `summarize(file, sheetName, firstRow, groupBy?, values?, filters?, normalizeGroups?, sortBy?)` | Pivot-style group totals: rows, sum, avg, min, max, count, distinct, with filters. Can merge groups that differ only in spelling |
+| `compare_sheets(file, otherFile?, left, right, columns?, mode?, tolerance?, show?)` | Reconcile two lists by key, in one workbook or two: only on the left, only on the right, matched rows whose chosen columns differ, and keys used more than once. Writes nothing |
 | `describe_sheets`, `read_sheet` | Read. Uses the working copy if one exists, otherwise a read-only snapshot |
 | `write_to_sheet`, `format_range`, `create_table`, `copy_sheet` | Edit the working copy. Needs approval |
 
@@ -101,6 +106,9 @@ Benchmarked on two generated workbooks: **wide**, 31 MB (a 20,000-row × 190-col
 | `read_columns` | 0.2 | 0.1–0.3 |
 | `match_rows` (16,000 × 5,143 / 160,000 × 17,143 rows) | 4.5 | 8.3 |
 | `assign_ids` (1,976 / 6,708 cells) | 3.4 | 2.6 |
+| `check_column`, `summarize`, `compare_sheets`, `lookup_column` preview | 1.5–1.7 | 1.4–2.3 |
+| `lookup_column` write (5,662 / 21,078 cells) | 5.2 | 4.5 |
+| `write_column` (10,000 cells) | 3.9 | 2.4 |
 | `write_to_sheet`, `format_range`, `create_table`, `copy_sheet` | 4.5–5 | 3.7–4.5 |
 | `fill_formula` (20,000 / 200,000 cells) | 5 | 6 |
 | Review screen (75,859 / 362,957 changed cells) | 7.8 | 6 |
@@ -110,11 +118,11 @@ Every call is well under the tunnel's 100-second limit. The engine uses about 2�
 Why it's fast:
 
 - **The engine keeps the workbook parsed between calls** (see the patches below). Only the first call on a file pays for parsing, and only for the sheets it touches. Each write then costs about one save.
-- **XLSafe's own data tools don't use the engine.** `find_columns`, `read_columns`, `match_rows`, `review_matches` and `assign_ids` stream one sheet's XML through native zlib and parse only the columns asked for.
-- **`assign_ids` edits the sheet XML in the working copy directly.** Every other part of the file is copied byte for byte. It fills only cells that look empty and have no formula, and writes nothing if any target cell is refused, so a pair never gets an ID on one side only.
+- **XLSafe's own data tools don't use the engine.** `find_columns`, `read_columns`, `check_column`, `summarize`, `compare_sheets`, `match_rows`, `review_matches`, `lookup_column`, `write_column` and `assign_ids` stream one sheet's XML through native zlib and parse only the columns asked for.
+- **`assign_ids`, `write_column` and `lookup_column` edit the sheet XML in the working copy directly.** Every other part of the file is copied byte for byte. It fills only cells that look empty and have no formula, and writes nothing if any target cell is refused, so a pair never gets an ID on one side only. They refuse to write more than 26 columns past a sheet's data unless asked: the engine pads every such row out to that column, which made the next read of a 60,000-row sheet take 23 s instead of 3 s.
 - **The Review screen skips every sheet and row whose stored XML is unchanged**, and walks changed sheets in step, so memory stays flat.
 
-Claude is told to read large sheets in pages, to use `find_columns` / `read_columns` for tall sheets and `match_rows` for matching, and to use formulas and `fill_formula` rather than reading or writing every row.
+Claude is told to read large sheets in pages, to use `find_columns` / `read_columns` for tall sheets, `check_column` before matching or writing IDs, `summarize` for totals, `lookup_column` and `compare_sheets` for lookups and reconciliations, `match_rows` for matching, and `write_column` or `fill_formula` rather than writing every row.
 
 ## Patched excel-mcp-server
 

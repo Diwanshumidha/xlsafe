@@ -32,7 +32,9 @@ export const SERVER_INSTRUCTIONS = `You are connected to XLSafe, which gives you
 - Reading is always allowed. Editing needs the user's approval: call request_edit_access (or just call an editing tool and the user will be asked).
 - You never edit the user's real files. Every edit goes to a private working copy; the user reviews the changes in the XLSafe app and decides whether to apply them. Tell the user to open XLSafe to review and apply when you are done.
 - Reads show your own pending edits once you have edited a file.
-- Large sheets (thousands of rows): don't read everything. Use find_columns to find the right columns by header (it also shows how full each column is and which values repeat), and read_columns for compact, paged reads of just the columns you need: both are much faster than describe_sheets and read_sheet on big files. For totals and statistics, write formulas (SUM, SUMIFS, COUNTIFS, AVERAGEIFS...) into cells and read the result. For a calculated column, use fill_formula instead of writing every row.
+- Large sheets (thousands of rows): don't read everything. Use find_columns to find the right columns by header (it also shows how full each column is and which values repeat), and read_columns for compact, paged reads of just the columns you need: both are much faster than describe_sheets and read_sheet on big files. For totals, counts and breakdowns, use summarize (group totals with filters) rather than reading rows; write formulas (SUMIFS, COUNTIFS...) only when the user wants them in the file. For a calculated column, use fill_formula. To write many values into a column (hundreds or thousands of rows), use write_column, not write_to_sheet.
+- Before matching on a column or writing IDs into one, run check_column on it: it finds duplicates, blanks, text in number or ID columns, stray spaces and odd entries. Tell the user what it finds before changing anything.
+- Bringing a value from one list into another by a shared key (VLOOKUP-style): use lookup_column, preview first, then write:true. Reconciling two lists or two files (what's missing, what differs): use compare_sheets.
 - Matching rows between two lists (reconciliations, register vs. verification, giving matched items a shared ID): use match_rows, check the weakest and borderline pairs with review_matches, then assign_ids. Don't try to match thousands of rows by reading them yourself. Before matching, confirm the column letters with find_columns, and tell the user if the request names a column that doesn't fit (e.g. it holds quantities, not IDs) or two columns share the same header.
 - Values you read back are computed by a built-in engine that doesn't support array arithmetic inside functions (e.g. SUMPRODUCT(A2:A9,1-B2:B9) shows #VALUE!). Excel calculates those correctly when the file is opened; prefer SUMIFS/COUNTIFS-style formulas when you need to read the result yourself.`;
 
@@ -84,8 +86,7 @@ export class ToolLayer {
       },
       {
         name: "fill_formula",
-        description:
-          `Fill one formula down (and/or across) a whole range, like dragging Excel's fill handle. Write the formula for the FIRST cell of the range; relative references are adjusted for every other cell, $-locked ones are not. Use this instead of write_to_sheet for calculated columns on large sheets (up to ${MAX_FILL_CELLS.toLocaleString()} cells per call). Edits a safe working copy; needs the user's approval.`,
+        description: `Fill one formula down (and/or across) a whole range, like dragging Excel's fill handle. Write the formula for the FIRST cell of the range; relative references are adjusted for every other cell, $-locked ones are not. Use this instead of write_to_sheet for calculated columns on large sheets (up to ${MAX_FILL_CELLS.toLocaleString()} cells per call). Edits a safe working copy; needs the user's approval.`,
         inputSchema: {
           type: "object",
           properties: {
@@ -135,7 +136,12 @@ export class ToolLayer {
         case "read_columns":
         case "match_rows":
         case "review_matches":
-        case "assign_ids": {
+        case "assign_ids":
+        case "check_column":
+        case "write_column":
+        case "lookup_column":
+        case "summarize":
+        case "compare_sheets": {
           const res = await this.data.call(name, args);
           return { ...res, content: res.content.map((c) => (c.type === "text" ? { ...c, text: capText(this.scrub(c.text, [])) } : c)) };
         }
@@ -212,7 +218,13 @@ export class ToolLayer {
     this.d.audit.log("tool", `fill_formula ${f.aiPath} [${sheetName}!${range}] ${cells.toLocaleString()} cells`, !failed, { write: true });
     if (failed) {
       const msg = (res.content ?? []).map((c) => (c.type === "text" ? c.text : "")).join("");
-      return text(this.scrub(msg, [[wc.workPath, f.aiPath], [f.absPath, f.aiPath]]), true);
+      return text(
+        this.scrub(msg, [
+          [wc.workPath, f.aiPath],
+          [f.absPath, f.aiPath],
+        ]),
+        true,
+      );
     }
     this.d.workspace.markEdited(wc);
     this.d.onChange();
@@ -276,13 +288,28 @@ export class ToolLayer {
       this.d.workspace.markEdited(wc);
       this.d.onChange();
     }
-    this.d.audit.log("tool", `${tool.name.replace(/^excel_/, "")} ${f.aiPath}${args.sheetName ? ` [${String(args.sheetName)}${args.range ? "!" + String(args.range) : ""}]` : ""}`, !res.isError, {
-      write: !isRead,
-    });
+    this.d.audit.log(
+      "tool",
+      `${tool.name.replace(/^excel_/, "")} ${f.aiPath}${args.sheetName ? ` [${String(args.sheetName)}${args.range ? "!" + String(args.range) : ""}]` : ""}`,
+      !res.isError,
+      {
+        write: !isRead,
+      },
+    );
     return {
       ...res,
       content: (res.content ?? []).map((c) =>
-        c.type === "text" ? { ...c, text: capText(this.scrub(c.text, [[target, f.aiPath], [f.absPath, f.aiPath]])) } : c,
+        c.type === "text"
+          ? {
+              ...c,
+              text: capText(
+                this.scrub(c.text, [
+                  [target, f.aiPath],
+                  [f.absPath, f.aiPath],
+                ]),
+              ),
+            }
+          : c,
       ),
     };
   }
@@ -315,7 +342,10 @@ const MAX_REPLY_CHARS = 200_000;
 /** Keep any single reply small enough for the AI's context. */
 function capText(t: string): string {
   if (t.length <= MAX_REPLY_CHARS) return t;
-  return t.slice(0, MAX_REPLY_CHARS) + `\n\n[XLSafe: reply truncated; ${(t.length - MAX_REPLY_CHARS).toLocaleString()} more characters not shown. Read a smaller range.]`;
+  return (
+    t.slice(0, MAX_REPLY_CHARS) +
+    `\n\n[XLSafe: reply truncated; ${(t.length - MAX_REPLY_CHARS).toLocaleString()} more characters not shown. Read a smaller range.]`
+  );
 }
 
 function text(t: string, isError = false): CallToolResult {
