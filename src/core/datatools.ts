@@ -7,6 +7,7 @@ import { matchRecords, MatchMode, MatchRecord, normalize, similarity } from "./m
 import { Book, Cell, encodeXml, numToCol, parseCol, splitRef } from "./xlsx.js";
 import { CellEdit, WorkbookPatch } from "./xlpatch.js";
 import type { Workspace } from "./workspace.js";
+import { SheetTools } from "./sheettools.js";
 
 /**
  * XLSafe's own data tools for large workbooks. They read with a streaming reader instead of the
@@ -15,7 +16,7 @@ import type { Workspace } from "./workspace.js";
  * happens here; the AI gets summaries and decides.
  */
 
-interface Deps {
+export interface DataToolDeps {
   guard: FolderGuard;
   workspace: Workspace;
   audit: AuditLog;
@@ -67,9 +68,13 @@ export class DataTools {
   private plans = new Map<string, Plan>();
   private writing: Promise<unknown> = Promise.resolve();
 
-  constructor(private d: Deps) {}
+  private more: SheetTools;
 
-  static readonly NAMES = new Set(["find_columns", "read_columns", "match_rows", "review_matches", "assign_ids"]);
+  constructor(private d: DataToolDeps) {
+    this.more = new SheetTools(d);
+  }
+
+  static readonly NAMES = new Set(["find_columns", "read_columns", "match_rows", "review_matches", "assign_ids", ...SheetTools.NAMES]);
 
   tools(): Tool[] {
     return [
@@ -184,6 +189,7 @@ export class DataTools {
         },
         annotations: { readOnlyHint: false, destructiveHint: true },
       },
+      ...this.more.tools(),
     ];
   }
 
@@ -197,13 +203,19 @@ export class DataTools {
         return this.matchRows(a);
       case "review_matches":
         return this.review(a);
-      case "assign_ids": {
-        const p = this.writing.then(() => this.assignIds(a));
-        this.writing = p.catch(() => {});
-        return p;
-      }
+      case "assign_ids":
+        return this.queue(() => this.assignIds(a));
     }
+    if (SheetTools.WRITES.has(name)) return this.queue(() => this.more.call(name, a));
+    if (SheetTools.NAMES.has(name)) return this.more.call(name, a);
     throw new UserError(`Unknown tool '${name}'.`);
+  }
+
+  /** Writes to working copies run one at a time. */
+  private queue(fn: () => Promise<CallToolResult>): Promise<CallToolResult> {
+    const p = this.writing.then(fn);
+    this.writing = p.catch(() => {});
+    return p;
   }
 
   private async open(file: unknown): Promise<{ f: ResolvedFile; book: Book; path: string }> {

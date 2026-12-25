@@ -16,6 +16,8 @@ import { ZipFile } from "./zipfile.js";
 export interface Cell {
   value: string;
   formula: boolean;
+  /** How Excel stores the value: a number (dates included), text, TRUE/FALSE or an error like #N/A. */
+  kind: "number" | "text" | "bool" | "error";
   /** With rows({detail}): the formula text without '=' (shared formulas expanded), and the style index. */
   f?: string;
   s?: number;
@@ -275,6 +277,7 @@ function parseCells(
     const formula = inner.indexOf("<f") >= 0;
     const t = attr(attrs, "t");
     let value = "";
+    let kind: Cell["kind"] = t === "b" ? "bool" : t === "e" ? "error" : t === undefined || t === "n" ? "number" : "text";
     if (t === "inlineStr") {
       const is = /<is>([\s\S]*?)<\/is>/.exec(inner);
       value = is ? richText(is[1]) : "";
@@ -286,7 +289,8 @@ function parseCells(
         else if (t === undefined || t === "n") {
           // Stored as text like 0.63159685013596101 or 1.0E-3: show it the way Excel does.
           const n = Number(v);
-          value = v.trim() !== "" && Number.isFinite(n) ? String(n) : decodeXml(v);
+          if (v.trim() !== "" && Number.isFinite(n)) value = String(n);
+          else [value, kind] = [decodeXml(v), "text"];
         } else value = decodeXml(v);
       }
     }
@@ -311,11 +315,11 @@ function parseCells(
         }
       }
       if (value === "" && !formula) continue;
-      out.set(col, { value, formula, f: formula ? (f ?? "") : undefined, s: s === undefined ? undefined : Number(s) });
+      out.set(col, { value, formula, kind, f: formula ? (f ?? "") : undefined, s: s === undefined ? undefined : Number(s) });
       continue;
     }
     if (value === "" && !formula) continue;
-    out.set(col, { value, formula });
+    out.set(col, { value, formula, kind });
   }
   return out;
 }
